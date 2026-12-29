@@ -2,7 +2,7 @@ import React from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import {
   LayoutDashboard, Bot, PhoneCall, History, PhoneOutgoing, Users,
-  Landmark, Building2, Settings, Mic
+  Landmark, Settings, Mic
 } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 
@@ -49,7 +49,6 @@ export default function MainLayout() {
           <div className="nav-label">Domains</div>
           <NavLink to="/customers" className="nav-link"><Users size={17} /> Customers</NavLink>
           <NavLink to="/banking" className="nav-link"><Landmark size={17} /> Banking</NavLink>
-          <NavLink to="/real-estate" className="nav-link"><Building2 size={17} /> Real Estate</NavLink>
 
           <div className="nav-label">System</div>
           <NavLink to="/settings" className="nav-link"><Settings size={17} /> Settings</NavLink>

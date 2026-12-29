@@ -58,5 +58,38 @@
 - Local **live CIBIL/credit score** API is not connected (agent honestly classifies `CREDIT_SCORE_INFO` as `INFORMATION_UNAVAILABLE`).
 - `MOCK_LOCAL_AI` fallback handles configured intents deterministically when `SARVAM_API_KEY` is unavailable; open-ended reasoning uses **`SARVAM_LLM` (`sarvam-105b-conversations`)**.
 - Real PSTN calling remains intentionally disabled (`OUTGOING_ALLOW_REAL_CALLS=false`).
-- Restart required for the running backend JAR to pick up the newly compiled classes.
+
+---
+
+## 5. Response Simplicity & Question Relevance Upgrade (2026-12-29)
+
+### Goal
+Replace lengthy, multi-solution answers with **one simple, direct, phone-friendly answer** (1–3 short sentences, ~20–45 words for normal replies, max 1 follow-up question) across Banking and Real Estate in Telugu, English, Hindi, and mixed-language speech — while keeping Sarvam LLM primary, KB/DB grounding intact, and critical fraud/security warnings preserved.
+
+### Changes Made
+- **New post-generation formatter:** [VoiceResponseFormatter.java](file:///D:/project/backend/src/main/java/com/voiceagent/ai/VoiceResponseFormatter.java)
+  - Applied after **both** Sarvam LLM and local fallback generation (never blindly truncates mid-sentence!).
+  - Strips markdown/bullets/asterisks, repeated welcome intros (`"Welcome to ABC Bank/Properties"`, Telugu/Hindi equivalents), filler openers, trailing generic service-menu fluff, and extra stacked questions (max **1** follow-up `?`).
+  - Splits cleanly across English, Telugu, and Hindi Devanagari danda (`।`) while preserving decimals, URLs (`cybercrime.gov.in`, `cms.rbi.org.in`), `sq.ft`, `p.a.`, and ticket IDs.
+  - Protects critical warning sentences (`1930`, `cybercrime`, `OTP`/`PIN`/`CVV`/`password`, `block`/`బ్లాక్`/`ब्लॉक`, ticket IDs, auth gates, RERA/IFSC) so safety information is **never** dropped.
+- **Tightened system prompts:**
+  - [BankingAgentPrompt.java](file:///D:/project/backend/src/main/java/com/voiceagent/ai/banking/BankingAgentPrompt.java) — Direct Answer & Simplicity rule (1–3 short sentences, 1 sentence for simple factual queries, zero unnecessary alternatives, no question repetition, max 1 follow-up question).
+  - [RealEstateAgentPrompt.java](file:///D:/project/backend/src/main/java/com/voiceagent/ai/realestate/RealEstateAgentPrompt.java) — same concise human property-advisor discipline.
+- **Trimmed fallback replies & token cap:** [AIConversationService.java](file:///D:/project/backend/src/main/java/com/voiceagent/ai/AIConversationService.java)
+  - Wired `VoiceResponseFormatter` before persistence/return; added `wordCount` and `formattedForVoice: true` to `diagnostics`.
+  - Lowered Sarvam LLM `max_tokens` ceiling to `320` (default `280`) and temperature default to `0.25`.
+  - Shortened `BALANCE_AUTH_REQUIRED`, `GENERAL_BANKING_HELP`, `ASK_LOCATION` (price-specific wording like `"2BHK ధర ప్రాపర్టీని బట్టి మారుతుంది. మీరు ఏ ప్రాంతంలో వెతుకుతున్నారు?"`), `ASK_BUDGET`, `PROPERTY_AVAILABILITY`, and anti-repetition prompt.
+- **Telugu lost-card variant bug caught & fixed:** [BankingKnowledgeService.java](file:///D:/project/backend/src/main/java/com/voiceagent/banking/BankingKnowledgeService.java#L313-L318)
+  - Added `"కార్డు పోయింది"` / `"atm కార్డు పోయింది"` (vowel-ending Telugu spelling) to `CARD_BLOCK_LOST` and tightened EN/TE/HI lost-card replies.
+- **New test suite:** [ResponseSimplicityTests.java](file:///D:/project/backend/src/test/java/com/voiceagent/ResponseSimplicityTests.java) (3 test methods covering formatter fluff stripping, safety warning preservation, Hindi `।` splitting, simple Banking EN/TE/HI/Tenglish, urgent fraud 1930, and Real Estate multi-turn conciseness).
+
+### Actual Verification Results (After Simplicity Upgrade)
+
+| Check | Status | Actual Result |
+|---|---|---|
+| Full backend Maven suite (`mvn test -o` with Mockito `-javaagent`) | **PASS** | **`22/22` tests passed, `0` failures, `0` errors** (`BUILD SUCCESS`, 40.7s) — `ResponseSimplicityTests` (3/3), `OpenEndedBankingAiTests` (3/3, **105/105** questions), `AiIntelligenceComprehensiveTests` (3/3), `SarvamLlmClientServiceTest` (3/3), `SarvamSpeechTtsClientTest` (4/4), `VoiceAgentApplicationTests` (6/6). |
+| Frontend production build (`npm run build`) | **PASS** | `vite v6.4.6`, `1654` modules transformed, `0` errors (`5.99s`). |
+| Live Sarvam LLM conciseness check | **NOT TESTED** | Local offline sandbox runs with `SARVAM_API_KEY=""`; live LLM output length/tone should be spot-checked after restarting the backend with `SARVAM_API_KEY`. |
+| Deployment | **NOT PERFORMED** | Kept local per instructions; `OUTGOING_ALLOW_REAL_CALLS=false`. |
+
 

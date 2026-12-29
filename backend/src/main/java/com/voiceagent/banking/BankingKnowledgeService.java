@@ -33,7 +33,15 @@ public class BankingKnowledgeService {
             "मेरा", "मेरी", "मुझे", "क्या", "है", "कैसे", "बताएं", "बताइए", "चाहिए", "के", "का", "की", "को", "में"
     );
 
-    public record ScoredEntry(BankingKnowledgeEntry entry, int score) {}
+    public static final int MIN_CONFIDENCE_SCORE = 6;
+
+    public record ScoredEntry(BankingKnowledgeEntry entry, int score, double confidence, String sourceType) {
+        public ScoredEntry(BankingKnowledgeEntry entry, int score) {
+            this(entry, score, Math.min(0.98, 0.50 + score * 0.03),
+                    ("BANK_POLICY_CONFIG".equals(entry.getSourceLabel()) || "DATABASE_PRODUCT_INFO".equals(entry.getSourceLabel()))
+                            ? "BANK_SPECIFIC" : "GENERAL_BANKING");
+        }
+    }
 
     private final BankingKnowledgeRepository repository;
     private final TenantRepository tenantRepository;
@@ -74,7 +82,7 @@ public class BankingKnowledgeService {
         List<ScoredEntry> scored = new ArrayList<>();
         for (BankingKnowledgeEntry entry : enabled) {
             int score = scoreEntry(entry, lowerQuery, tokens);
-            if (score >= 4) {
+            if (score >= MIN_CONFIDENCE_SCORE) {
                 scored.add(new ScoredEntry(entry, score));
             }
         }
@@ -159,6 +167,10 @@ public class BankingKnowledgeService {
         e.setEnabled(req.enabled() == null || req.enabled());
     }
 
+    private static final Set<String> EXACT_ACRONYM_KEYWORDS = Set.of(
+            "upi", "kyc", "fd", "rd", "emi", "ifsc", "micr", "pin", "otp", "cvv", "neft", "rtgs", "imps", "tds", "atm", "pan", "ecs", "bsbda", "cibil", "dicgc"
+    );
+
     private int scoreEntry(BankingKnowledgeEntry entry, String lowerQuery, Set<String> tokens) {
         int score = 0;
         String kwRaw = entry.getKeywords() != null ? entry.getKeywords().toLowerCase(Locale.ROOT) : "";
@@ -166,11 +178,18 @@ public class BankingKnowledgeService {
         for (String rawPhrase : phrases) {
             String phrase = rawPhrase.trim();
             if (phrase.length() < 2) continue;
+            if (EXACT_ACRONYM_KEYWORDS.contains(phrase)) {
+                if (tokens.contains(phrase) || lowerQuery.contains(phrase)) {
+                    // Exact banking acronym only counts as a strong hit when matched as a whole token
+                    if (tokens.contains(phrase)) score += 7;
+                }
+                continue;
+            }
             if (lowerQuery.contains(phrase)) {
                 score += phrase.contains(" ") ? 10 : (phrase.length() >= 5 ? 6 : 4);
-            } else if (phrase.length() >= 4) {
+            } else if (phrase.length() >= 5) {
                 for (String token : tokens) {
-                    if (token.length() >= 4 && (phrase.equals(token) || phrase.startsWith(token) || token.startsWith(phrase))) {
+                    if (token.length() >= 5 && (phrase.equals(token) || phrase.startsWith(token) || token.startsWith(phrase))) {
                         score += 3;
                         break;
                     }
@@ -179,8 +198,8 @@ public class BankingKnowledgeService {
         }
         String titleLower = entry.getTitle() != null ? entry.getTitle().toLowerCase(Locale.ROOT) : "";
         for (String token : tokens) {
-            if (token.length() >= 4 && titleLower.contains(token)) {
-                score += 3;
+            if (token.length() >= 5 && titleLower.contains(token)) {
+                score += 2;
             }
         }
         return score;
@@ -232,6 +251,13 @@ public class BankingKnowledgeService {
     private List<SeedItem> buildDefaultEntries() {
         return List.of(
                 // === A. BANK ACCOUNTS ===
+                new SeedItem("ACCOUNTS", "ACC_TYPES_OVERVIEW", "Bank Account Types Comparison",
+                        "account types,types of accounts,which account,savings vs current,different accounts,khata prakar,అకౌంట్ రకాలు,ఖాతా రకాలు,ఏ ఖాతా,खाते के प्रकार,अकाउंट टाइप",
+                        "ABC Bank supports Savings, Current, Salary, and Basic Zero-Balance (BSBDA) accounts. Which account type would you like to know about?",
+                        "ABC బ్యాంక్‌లో సేవింగ్స్, కరెంట్, సాలరీ మరియు జీరో-బ్యాలెన్స్ (BSBDA) ఖాతాలు ఉంటాయి. మీకు ఏ ఖాతా రకం గురించి వివరాలు కావాలి?",
+                        "ABC बैंक में बचत, चालू, सैलरी और जीरो-बैलेंस (BSBDA) खाते उपलब्ध हैं। आप किस खाते के बारे में जानना चाहते हैं?",
+                        "BANK_POLICY_CONFIG", false, true),
+
                 new SeedItem("ACCOUNTS", "ACC_SAVINGS", "Savings Account Overview",
                         "savings account,saving account,sb account,savings interest,సేవింగ్స్ ఖాతా,సేవింగ్స్ అకౌంట్,పొదుపు ఖాతా,बचत खाता,सेविंग्स अकाउंट",
                         "A savings account is for everyday deposits, withdrawals, UPI, debit cards, and earning interest on idle funds. Exact ABC Bank savings interest rates and slab rules should be confirmed at your branch or official bank website.",
@@ -254,14 +280,14 @@ public class BankingKnowledgeService {
                         "STANDARD_BANKING_PROCEDURE", false, true),
 
                 new SeedItem("ACCOUNTS", "ACC_ZERO_BALANCE_MIN_BAL", "Zero-Balance & Minimum Balance Rules",
-                        "zero balance,bsbda,basic savings,minimum balance,min balance,amb,mab,penalty,జీరో బ్యాలెన్స్,కనీస బ్యాలెన్స్,మినిమమ్ బ్యాలెన్స్,जीरो बैलेंस,न्यूनतम बैलेंस,मिनिमम बैलेंस",
+                        "zero balance,bsbda,basic savings,minimum balance,minimum balance for savings,minimum balance requirement,min balance,amb,mab,penalty,జీరో బ్యాలెన్స్,కనీస బ్యాలెన్స్,మినిమమ్ బ్యాలెన్స్,जीरो बैलेंस,न्यूनतम बैलेंस,मिनिमम बैलेंस",
                         "Under RBI guidelines, Basic Savings Bank Deposit Accounts (BSBDA) require zero minimum balance and provide basic free withdrawals and debit card services. Regular savings/current accounts may have Monthly Average Balance (MAB) rules; exact ABC Bank MAB amounts and charges must be confirmed at the branch.",
                         "RBI నిబంధనల ప్రకారం బేసిక్ సేవింగ్స్ ఖాతా (BSBDA) కు కనీస బ్యాలెన్స్ అవసరం లేదు. సాధారణ ఖాతాలకు నెలవారీ సగటు బ్యాలెన్స్ నియమాలు ఉండవచ్చు; ABC బ్యాంక్ ఖచ్చితమైన మొత్తం మరియు జరిమానాలను బ్రాంచ్‌లో నిర్ధారించండి.",
                         "RBI दिशानिर्देशों के अनुसार बेसिक सेविंग्स अकाउंट (BSBDA) में न्यूनतम बैलेंस की आवश्यकता नहीं होती। सामान्य खातों के लिए ABC बैंक का सटीक न्यूनतम बैलेंस और शुल्क शाखा से पुष्टि करें।",
                         "RBI_GUIDANCE", false, true),
 
                 new SeedItem("ACCOUNTS", "ACC_OPENING", "How to Open a Bank Account",
-                        "open account,new account,account opening,create account,khata kholna,ఖాతా తెరవడం,కొత్త ఖాతా,అకౌంట్ ఓపెన్,खाता खोलना,नया खाता",
+                        "open account,open a new bank account,new bank account,new account,account opening,create account,khata kholna,ఖాతా తెరవడం,కొత్త ఖాతా,అకౌంట్ ఓపెన్,खाता खोलना,नया खाता",
                         "To open a new bank account in India, visit a branch or official digital onboarding channel with valid KYC documents such as Aadhaar or Passport/Voter ID/Driving Licence (OVD), PAN card (or Form 60), and a passport-size photograph. Exact ABC Bank onboarding availability should be confirmed with the branch.",
                         "కొత్త బ్యాంక్ ఖాతా తెరవడానికి చెల్లుబాటు అయ్యే KYC పత్రాలు (ఆధార్/పాస్‌పోర్ట్/డ్రైవింగ్ లైసెన్స్), PAN కార్డ్ (లేదా ఫారం 60) మరియు ఫోటోతో బ్రాంచ్ లేదా అధికారిక డిజిటల్ ఛానెల్‌ను సంప్రదించండి.",
                         "नया बैंक खाता खोलने के लिए वैध KYC दस्तावेज़ (आधार/पासपोर्ट/वोटर आईडी/ड्राइविंग लाइसेंस), PAN कार्ड (या फॉर्म 60) और फोटो लेकर शाखा या आधिकारिक डिजिटल चैनल पर जाएं।",
@@ -296,11 +322,25 @@ public class BankingKnowledgeService {
                         "STANDARD_BANKING_PROCEDURE", false, false),
 
                 // === B. DEBIT AND CREDIT CARDS ===
+                new SeedItem("CARDS", "CARD_ATM_TXN_FAILURE", "ATM Withdrawal Problems & Card Transaction Failures",
+                        "atm withdrawal problem,atm cash not dispensed,cash not came,card transaction failed,card failed,money deducted atm,atm lo dabbulu raledu,paise nahi nikle,एटीएम से पैसे नहीं निकले,कार्ड ट्रांजैक्शन फेल,ఏటీఎం డబ్బులు రాలేదు,కార్డ్ ఫెయిల్",
+                        "If cash was not dispensed at an ATM or a card payment failed after debit, it typically auto-reverses within T+1 to T+5 working days under RBI rules. Save the slip or transaction reference and contact support if not reversed.",
+                        "ATM లో డబ్బులు రాకపోయినా లేదా కార్డ్ చెల్లింపు ఫెయిల్ అయి డబ్బు కట్ అయినా సాధారణంగా T+1 నుండి T+5 పని దినాలలో ఆటోమేటిక్‌గా తిరిగి జమ అవుతుంది. రిఫరెన్స్ నంబర్ దాచుకోండి.",
+                        "यदि ATM से नकदी नहीं निकली या कार्ड भुगतान विफल होकर पैसे कट गए, तो RBI नियमों के तहत सामान्यतः T+1 से T+5 कार्य दिवस में राशि वापस आ जाती है। संदर्भ संख्या संभालकर रखें।",
+                        "RBI_GUIDANCE", false, false),
+
+                new SeedItem("CARDS", "CARD_BILL_PAYMENT", "Credit Card Bill Payments",
+                        "credit card payment,credit card bill,pay credit card,bill due date,card bill,క్రెడిట్ కార్డ్ బిల్,బిల్ చెల్లింపు,क्रेडिट कार्ड बिल,बिल भुगतान",
+                        "Pay your credit card bill via official mobile/internet banking or UPI before the due date to avoid late fees and interest. Should I explain minimum due vs full payment?",
+                        "లేట్ ఫీజు మరియు వడ్డీ తప్పించుకోవడానికి బిల్లు తేదీలోపు అధికారిక యాప్, నెట్ బ్యాంకింగ్ లేదా UPI ద్వారా క్రెడిట్ కార్డ్ బిల్ చెల్లించండి.",
+                        "लेट फीस और ब्याज से बचने के लिए देय तिथि से पहले आधिकारिक ऐप, नेट बैंकिंग या UPI से क्रेडिट कार्ड बिल का भुगतान करें।",
+                        "STANDARD_BANKING_PROCEDURE", false, false),
+
                 new SeedItem("CARDS", "CARD_DEBIT_OVERVIEW", "Debit Card / ATM Card Services",
                         "debit card,atm card,debit card features,atm withdrawal,డెబిట్ కార్డ్,ఏటీఎం కార్డ్,ఏటిఎం,डेबिट कार्ड,एटीएम कार्ड",
-                        "Debit/ATM cards draw funds directly from your linked bank account for ATM cash withdrawals, POS shopping, and online payments. You can manage domestic/international usage and daily limits via official mobile/internet banking. Exact ABC Bank card variants and annual charges should be confirmed at your branch.",
-                        "డెబిట్/ATM కార్డ్ ద్వారా మీ ఖాతా నుండే నేరుగా నగదు ఉపసంహరణ, షాపింగ్ మరియు ఆన్‌లైన్ చెల్లింపులు చేయవచ్చు. రోజువారీ పరిమితులను అధికారిక యాప్‌లో మార్చుకోవచ్చు. ABC బ్యాంక్ కార్డ్ రకాలు, చార్జీలను బ్రాంచ్‌లో నిర్ధారించండి.",
-                        "डेबिट/एटीएम कार्ड आपके बैंक खाते से सीधे नकदी निकासी, शॉपिंग और ऑनलाइन भुगतान की सुविधा देता है। दैनिक सीमाएं आधिकारिक ऐप से नियंत्रित की जा सकती हैं। ABC बैंक के शुल्क शाखा से पुष्टि करें।",
+                        "Debit/ATM cards handle cash withdrawals, shopping, and online payments with adjustable daily limits in your bank app. Confirm ABC Bank charges at your branch.",
+                        "డెబిట్/ATM కార్డ్ నగదు ఉపసంహరణ, షాపింగ్, ఆన్‌లైన్ చెల్లింపులకు ఉపయోగపడుతుంది. రోజువారీ పరిమితులను యాప్‌లో మార్చుకోవచ్చు.",
+                        "डेबिट/एटीएम कार्ड से नकदी निकासी, शॉपिंग और ऑनलाइन भुगतान होता है। दैनिक सीमाएं ऐप से बदल सकते हैं।",
                         "STANDARD_BANKING_PROCEDURE", false, true),
 
                 new SeedItem("CARDS", "CARD_CREDIT_OVERVIEW", "Credit Card Overview",
@@ -311,24 +351,24 @@ public class BankingKnowledgeService {
                         "STANDARD_BANKING_PROCEDURE", false, true),
 
                 new SeedItem("CARDS", "CARD_BLOCK_LOST", "Blocking a Lost or Stolen Card",
-                        "block card,lost card,lost my debit card,lost my credit card,block it,stolen card,freeze card,hotlist,stop card,card poyindi,కార్డ్ పోయింది,కార్డ్ బ్లాక్,డెబిట్ కార్డ్ బ్లాక్,कार्ड खो गया,कार्ड ब्लॉक,कार्ड चोरी",
-                        "If your debit or credit card is lost, stolen, or compromised, block it immediately using the official ABC Bank mobile app, internet banking, or official 24x7 customer care helpline. Never share your card number, CVV, PIN, or OTP during a call. I can also register a high-priority complaint ticket or connect you to a bank officer right away.",
-                        "మీ డెబిట్ లేదా క్రెడిట్ కార్డ్ పోయినా లేదా దొంగిలించబడినా వెంటనే అధికారిక యాప్, నెట్ బ్యాంకింగ్ లేదా 24x7 హెల్ప్‌లైన్ ద్వారా బ్లాక్ చేయండి. కాల్‌లో కార్డ్ నంబర్, CVV, PIN లేదా OTP ఎప్పుడూ చెప్పకండి. నేను వెంటనే హై-ప్రయారిటీ టికెట్ నమోదు చేయగలను లేదా అధికారికి కలుపుతాను.",
-                        "यदि आपका डेबिट या क्रेडिट कार्ड खो गया या चोरी हो गया है, तो तुरंत आधिकारिक ऐप, नेट बैंकिंग या 24x7 हेल्पलाइन से उसे ब्लॉक करें। कॉल पर कभी कार्ड नंबर, CVV, PIN या OTP साझा न करें। मैं तुरंत शिकायत दर्ज कर सकता हूँ या अधिकारी से जोड़ सकता हूँ।",
+                        "block card,lost card,lost my debit card,lost my credit card,lost my atm card,block my lost,freeze my stolen,stolen credit card,block it,stolen card,freeze card,hotlist,stop card,card poyindi,కార్డ్ పోయింది,కార్డు పోయింది,atm కార్డు పోయింది,ఏటీఎం కార్డు పోయింది,డెబిట్ కార్డ్ ఎలా బ్లాక్,ఎలా బ్లాక్ చేయాలి,బ్లాక్ చేయాలి,కార్డు బ్లాక్,కార్డ్ బ్లాక్,డెబిట్ కార్డ్ బ్లాక్,పోయింది,कार्ड खो गया,कार्ड ब्लॉक,कार्ड चोरी",
+                        "Block your ATM/card immediately via the official bank app or helpline. Never share your OTP, PIN, or CVV.",
+                        "మీ ATM కార్డును వెంటనే అధికారిక బ్యాంక్ యాప్ లేదా హెల్ప్‌లైన్ ద్వారా బ్లాక్ చేయండి. OTP, PIN, CVV చెప్పకండి.",
+                        "अपना ATM कार्ड तुरंत आधिकारिक ऐप या हेल्पलाइन से ब्लॉक करें। OTP, PIN या CVV साझा न करें।",
                         "RBI_GUIDANCE", false, false),
 
                 new SeedItem("CARDS", "CARD_ACTIVATE_REPLACE", "Card Activation & Replacement",
-                        "activate card,activate my new,replacement credit card,replacement debit card,new card activation,card replacement,damaged card,expired card,card renew,కార్డ్ యాక్టివేషన్,కొత్త కార్డ్,కార్డ్ రీప్లేస్‌మెంట్,कार्ड एक्टिवेट,कार्ड रिप्लेसमेंट,खराब कार्ड",
+                        "activate card,activate my new,activate my new debit card,replace a damaged debit card,replacement credit card,replacement debit card,new card activation,card replacement,damaged debit card,damaged card,expired card,card renew,కార్డ్ యాక్టివేషన్,కొత్త కార్డ్,కార్డ్ రీప్లేస్‌మెంట్,कार्ड एक्टिवेट,कार्ड रिप्लेसमेंट,खराब कार्ड",
                         "New or replacement debit/credit cards can be activated through the bank's official mobile app, internet banking, or ATM green-PIN flow after identity verification. If a card is damaged or expired, request a replacement via the app or branch; confirm ABC Bank replacement fees before applying.",
                         "కొత్త లేదా రీప్లేస్‌మెంట్ కార్డ్‌ను అధికారిక యాప్, నెట్ బ్యాంకింగ్ లేదా ATM గ్రీన్-పిన్ ద్వారా యాక్టివేట్ చేసుకోవచ్చు. కార్డ్ పాడైనా లేదా గడువు ముగిసినా యాప్ లేదా బ్రాంచ్‌లో రీప్లేస్‌మెంట్ అభ్యర్థించండి.",
                         "नए या रिप्लेसमेंट कार्ड को आधिकारिक ऐप, नेट बैंकिंग या ATM ग्रीन-पिन से सक्रिय करें। क्षतिग्रस्त या समाप्त कार्ड के लिए ऐप या शाखा से नया कार्ड मंगवाएं।",
                         "STANDARD_BANKING_PROCEDURE", false, true),
 
                 new SeedItem("CARDS", "CARD_PIN_PROCEDURE", "Card PIN Generation / Reset Procedure",
-                        "pin generation,generate pin,generate a new atm pin,new atm pin,atm pin,green pin,set pin,reset pin,forgot pin,change atm pin,పిన్ సెట్,ఏటీఎం పిన్ మార్చడం,గ్రీన్ పిన్,पिन जनरेट,एटीएम पिन बदलना,ग्रीन पिन",
-                        "Never tell your ATM PIN to anyone, including bank staff or AI assistants. To generate or reset your PIN safely, use Green PIN at an official bank ATM, the official mobile banking app, or internet banking. If you suspect someone knows your PIN, change it immediately via official channels.",
-                        "మీ ATM PIN ను ఎప్పుడూ ఎవరికీ చెప్పకండి. కొత్త PIN సెట్ చేయడానికి లేదా మార్చడానికి అధికారిక బ్యాంక్ ATM లో గ్రీన్ పిన్, అధికారిక మొబైల్ యాప్ లేదా నెట్ బ్యాంకింగ్ మాత్రమే ఉపయోగించండి.",
-                        "अपना ATM PIN कभी किसी को न बताएं। सुरक्षित रूप से नया पिन बनाने या बदलने के लिए केवल आधिकारिक ATM (ग्रीन पिन), मोबाइल ऐप या नेट बैंकिंग का उपयोग करें।",
+                        "pin generation,generate pin,generate a new atm pin,new atm pin,atm pin,green pin,set pin,reset pin,forgot pin,change atm pin,పిన్ సెట్,ఏటీఎం పిన్ మార్చడం,గ్రీన్ పిన్,पिन जनरेट,एटीएम पिन बदलना,एटीएम पिन कैसे बदलें,पिन कैसे बदलें,ग्रीन पिन",
+                        "Set or reset your PIN via Green PIN at an official ATM or mobile banking app. Never tell your ATM PIN to anyone.",
+                        "అధికారిక ATM లో గ్రీన్ పిన్ లేదా మొబైల్ యాప్ ద్వారా కొత్త PIN సెట్ చేయండి. మీ PIN ను ఎవరికీ చెప్పకండి.",
+                        "आधिकारिक ATM (ग्रीन पिन) या मोबाइल ऐप से नया पिन बनाएं या बदलें। अपना ATM PIN कभी किसी को न बताएं।",
                         "RBI_GUIDANCE", false, false),
 
                 new SeedItem("CARDS", "CARD_LIMITS_INTL", "Card Limits & International Transactions",
@@ -341,23 +381,23 @@ public class BankingKnowledgeService {
                 // === C. DIGITAL BANKING ===
                 new SeedItem("DIGITAL_BANKING", "DIG_UPI_APPS", "UPI, Google Pay & PhonePe Support",
                         "upi,google pay,gpay,phonepe,receive refunds,without entering pin,without pin,paytm,bhim,upi pin,qr code,collect request,యూపీఐ,గూగుల్ పే,ఫోన్ పే,జీపే,यूपीआई,गूगल पे,फोनपे,भीम",
-                        "UPI (Unified Payments Interface) supports instant 24x7 bank-to-bank transfers via apps like Google Pay, PhonePe, BHIM, or bank apps. Remember: you only enter your UPI PIN to SEND money, never to receive money or claim cashback/refunds. Never share your UPI PIN or scan unknown QR codes.",
-                        "UPI ద్వారా గూగుల్ పే, ఫోన్ పే, BHIM వంటి యాప్‌లతో 24x7 తక్షణ డబ్బు బదిలీ చేయవచ్చు. ముఖ్య గమనిక: డబ్బు పంపడానికి మాత్రమే UPI PIN అవసరం; డబ్బు పొందడానికి లేదా రీఫండ్ కోసం ఎప్పుడూ PIN కొట్టకండి.",
-                        "UPI से Google Pay, PhonePe, BHIM जैसे ऐप्स द्वारा 24x7 तुरंत पैसे भेज सकते हैं। ध्यान रखें: UPI PIN केवल पैसे भेजने के लिए लगता है, पैसे प्राप्त करने या रिफंड के लिए कभी नहीं।",
+                        "UPI lets you send and receive money instantly on mobile. Only enter UPI PIN to send money, never to receive.",
+                        "UPI అనేది మొబైల్ ద్వారా వెంటనే డబ్బులు పంపడానికి, స్వీకరించడానికి ఉపయోగించే చెల్లింపు విధానం. డబ్బు పొందడానికి PIN అవసరం లేదు.",
+                        "UPI मोबाइल से तुरंत पैसे भेजने और पाने की डिजिटल भुगतान सेवा है। पैसे पाने के लिए PIN नहीं लगता।",
                         "RBI_GUIDANCE", false, false),
 
                 new SeedItem("DIGITAL_BANKING", "DIG_FAILED_PENDING_REFUND", "Failed or Pending Digital / UPI Transactions & Refunds",
-                        "failed transaction,pending transaction,money deducted,debited not credited,upi failed,refund,auto reversal,t+1,t+5,డబ్బు కట్ అయింది,ఫెయిల్డ్ లావాదేవీ,పెండింగ్,రీఫండ్,पैसे कट गए,फेल ट्रांजैक्शन,पेंडिंग,रिफंड",
-                        "Under RBI auto-reversal norms, failed UPI/IMPS/ATM debits are typically auto-reversed within T+1 working day (T+5 for certain ATM/POS failures). If funds are not reversed within the timeline, note the UTR/transaction reference and raise a complaint ticket so the bank can track and escalate it.",
-                        "RBI నియమాల ప్రకారం ఫెయిల్ అయిన UPI/IMPS/ATM లావాదేవీల డబ్బు సాధారణంగా T+1 పని దినంలో (కొన్ని ATM/POS కేసులలో T+5 లో) ఆటోమేటిక్‌గా తిరిగి జమ అవుతుంది. అలా రాకపోతే UTR నంబర్‌తో ఫిర్యాదు నమోదు చేయండి.",
-                        "RBI नियमों के अनुसार विफल UPI/IMPS/ATM कटौती सामान्यतः T+1 कार्य दिवस में (कुछ ATM/POS मामलों में T+5 में) अपने आप वापस आ जाती है। न आने पर UTR नंबर के साथ शिकायत दर्ज करें।",
+                        "failed transaction,pending transaction,transfer failed,failed via imps,neft pending,money transfer problem,money deducted,upi money was deducted,upi money deducted,debited not credited,upi failed,refund,auto reversal,t+1,t+5,డబ్బు కట్ అయింది,డబ్బులు కట్,upi డబ్బులు కట్,ఫెయిల్డ్ లావాదేవీ,పెండింగ్,రీఫండ్,पैसे कट गए,यूपीआई से पैसे कट गए,फेल ट्रांजैक्शन,पेंडिंग,रिफंड",
+                        "Failed UPI debits auto-reverse within T+1 working day. If delayed, raise a complaint with the UTR number.",
+                        "ఫెయిల్ అయిన UPI డబ్బు T+1 పని దినంలో తిరిగి జమ అవుతుంది. ఆలస్యమైతే UTR నంబర్‌తో ఫిర్యాదు చేయండి.",
+                        "विफल UPI राशि T+1 कार्य दिवस में अपने आप वापस आ जाती है। देरी होने पर UTR नंबर से शिकायत करें।",
                         "RBI_GUIDANCE", false, false),
 
                 new SeedItem("DIGITAL_BANKING", "DIG_NEFT_RTGS_IMPS", "NEFT vs RTGS vs IMPS Fund Transfers",
-                        "neft,rtgs,imps,fund transfer,money transfer,difference neft rtgs imps,transfer limit,ఎన్ఈఎఫ్టీ,ఆర్టీజీఎస్,ఐఎంపీఎస్,డబ్బు బదిలీ,ట్రాన్స్‌ఫర్,एनईएफटी,आरटीजीएस,आईएमपीएस,पैसे ट्रांसफर",
-                        "In India, IMPS works 24x7 for instant transfers (typically up to ₹5 lakh per transaction). NEFT works 24x7 in half-hourly batches with no minimum amount. RTGS works 24x7 for high-value real-time transfers starting from ₹2 lakh minimum. Exact ABC Bank transfer limits or fees should be confirmed on official channels.",
-                        "IMPS 24x7 తక్షణ బదిలీలకు (సాధారణంగా ₹5 లక్షల వరకు), NEFT కనీస పరిమితి లేకుండా 24x7 బ్యాచ్ బదిలీలకు, RTGS ₹2 లక్షలు మరియు అంతకంటే ఎక్కువ మొత్తాల రియల్-టైమ్ బదిలీలకు ఉపయోగపడుతుంది.",
-                        "भारत में IMPS 24x7 तुरंत ट्रांसफर (आमतौर पर ₹5 लाख तक), NEFT बिना न्यूनतम सीमा के 24x7 बैच ट्रांसफर और RTGS ₹2 लाख या उससे अधिक के रियल-टाइम ट्रांसफर के लिए उपलब्ध है।",
+                        "neft,rtgs,imps,minimum limit for rtgs,rtgs minimum,fund transfer,money transfer,difference neft rtgs imps,transfer limit,ఎన్ఈఎఫ్టీ,ఆర్టీజీఎస్,ఐఎంపీఎస్,డబ్బు బదిలీ,ట్రాన్స్‌ఫర్,एनईएफटी,आरटीजीएस,आईएमपीएस,पैसे ट्रांसफर",
+                        "IMPS is instant 24x7 (up to ₹5 lakh), NEFT runs 24x7 with no minimum, and RTGS is real-time from ₹2 lakh minimum.",
+                        "IMPS తక్షణ 24x7 (₹5 లక్షల వరకు), NEFT కనీస పరిమితి లేకుండా 24x7, RTGS ₹2 లక్షల నుండి రియల్-టైమ్ బదిలీ.",
+                        "IMPS 24x7 तुरंत (₹5 लाख तक), NEFT बिना न्यूनतम सीमा के 24x7 और RTGS ₹2 लाख से रियल-टाइम है।",
                         "RBI_GUIDANCE", false, true),
 
                 new SeedItem("DIGITAL_BANKING", "DIG_INTERNET_MOBILE_BANKING", "Internet Banking & Mobile Banking",
@@ -390,7 +430,7 @@ public class BankingKnowledgeService {
                         "DATABASE_PRODUCT_INFO", false, true),
 
                 new SeedItem("LOANS", "LOAN_REPAYMENT_FORECLOSURE", "Loan Repayment, Prepayment & Foreclosure",
-                        "foreclosure,foreclosure charges,floating rate,floating-rate,prepayment,prepayment penalty,part payment,close loan early,loan repayment,ecs,nach,auto debit,bounce,లోన్ క్లోజ్,ఫోర్‌క్లోజర్,ప్రీపేమెంట్,రుణ చెల్లింపు,फोरक्लोजर,प्रीपेमेंट,लोन बंद,ईएमआई बाउंस",
+                        "foreclosure,foreclosure charges,floating rate,floating-rate,prepayment,prepayment penalty,part payment,close loan early,loan repayment,ecs emi bounce,emi bounce,ecs,nach,auto debit,bounce,లోన్ క్లోజ్,ఫోర్‌క్లోజర్,ఫోర్‌క్లోజర్ ఛార్జీలు,ప్రీపేమెంట్,రుణ చెల్లింపు,फोरक्लोजर,फोरक्लोजर शुल्क,प्रीपेमेंट,लोन बंद,ईएमआई बाउंस",
                         "Loans are repaid monthly via EMI (often through ECS/NACH auto-debit). Under RBI rules, banks cannot charge foreclosure/prepayment penalties on floating-rate term loans sanctioned to individual borrowers for non-business purposes. Fixed-rate loans and personal loans may have charges — confirm exact ABC Bank foreclosure terms with your branch.",
                         "రుణాలు సాధారణంగా ECS/NACH ద్వారా నెలవారీ EMI రూపంలో చెల్లించబడతాయి. RBI నియమాల ప్రకారం వ్యక్తిగత ఫ్లోటింగ్-రేట్ టర్మ్ లోన్లకు ముందస్తు మూసివేత జరిమానా ఉండదు. ఇతర రుణాల చార్జీలను ABC బ్యాంక్ బ్రాంచ్‌లో నిర్ధారించండి.",
                         "लोन की अदायगी मासिक EMI (ECS/NACH) से होती है। RBI नियमों के अनुसार व्यक्तिगत फ्लोटिंग-रेट टर्म लोन पर फोरक्लोजर शुल्क नहीं लगता। अन्य लोन के लिए ABC बैंक शर्तें शाखा से पुष्टि करें।",
@@ -413,24 +453,24 @@ public class BankingKnowledgeService {
 
                 new SeedItem("CREDIT_SCORE", "CS_IMPROVE_LOW_REPORT", "How to Improve a Low Credit Score & Check Credit Reports",
                         "improve credit score,low credit score,bad cibil,increase cibil,credit report,dispute error,loan with low score,స్కోర్ పెంచుకోవడం,తక్కువ క్రెడిట్ స్కోర్,క్రెడిట్ రిపోర్ట్,स्कोर कैसे बढ़ाएं,कम क्रेडिट स्कोर,क्रेडिट रिपोर्ट",
-                        "To improve your credit score: pay every EMI and credit card bill on time, keep credit card utilization below 30%, avoid applying for multiple loans at once, and check your official credit report annually (entitled to one free full report per bureau per year under RBI norms) to dispute errors.",
-                        "క్రెడిట్ స్కోర్ పెంచుకోవడానికి EMI మరియు క్రెడిట్ కార్డ్ బిల్లులు సమయానికి చెల్లించండి, కార్డ్ వినియోగం 30% లోపు ఉంచండి, ఒకేసారి ఎక్కువ లోన్ దరఖాస్తులు చేయకండి మరియు RBI నియమం ప్రకారం ఏడాదికోసారి ఉచిత క్రెడిట్ రిపోర్ట్ తనిఖీ చేయండి.",
-                        "क्रेडिट स्कोर बढ़ाने के लिए सभी EMI व बिल समय पर भरें, कार्ड उपयोग 30% से कम रखें, एक साथ कई लोन आवेदन न करें और RBI नियम के तहत वार्षिक निःशुल्क क्रेडिट रिपोर्ट जांचें।",
+                        "Pay your EMIs on time and reduce outstanding dues. Your credit score will improve gradually.",
+                        "మీ EMIలు సమయానికి చెల్లించండి. బకాయిలను తగ్గించండి. క్రమంగా మీ క్రెడిట్ స్కోర్ మెరుగుపడుతుంది.",
+                        "अपनी EMI समय पर भरें और बकाया कम करें। आपका क्रेडिट स्कोर धीरे-धीरे बढ़ेगा।",
                         "RBI_GUIDANCE", false, false),
 
                 // === F. DEPOSITS AND SAVINGS ===
                 new SeedItem("DEPOSITS", "DEP_FD_OVERVIEW", "Fixed Deposits (FD) & Premature Withdrawal",
-                        "fixed deposit,fd,fd rate,fd interest,maturity,premature withdrawal,break fd,fd renewal,auto renewal,ఫిక్స్‌డ్ డిపాజిట్,ఎఫ్‌డి,ఎఫ్‌డీ,మెచ్యూరిటీ,ముందస్తు ఉపసంహరణ,फिक्स्ड डिपॉजिट,एफडी,मैच्योरिटी,समय से पहले निकासी",
-                        "A Fixed Deposit (FD) locks a lump sum for a fixed tenure at an agreed interest rate, with payout or cumulative maturity options and optional auto-renewal. Premature withdrawal is usually allowed with a small interest penalty (except tax-saving 5-year FDs). Confirm exact ABC Bank FD rates, senior citizen extra rates, and penalty rules at the branch.",
-                        "ఫిక్స్‌డ్ డిపాజిట్ (FD) లో ఒకేసారి మొత్తం డబ్బును నిర్ణీత కాలానికి జమ చేసి వడ్డీ పొందవచ్చు. ఆటో-రెన్యువల్ సౌకర్యం కూడా ఉంటుంది; పన్ను ఆదా 5 ఏళ్ల FD తప్ప మిగిలినవి అవసరమైతే ముందుగా తీసుకోవచ్చు (పెనాల్టీ ఉండవచ్చు). ABC బ్యాంక్ FD రేట్లను బ్రాంచ్‌లో నిర్ధారించండి.",
-                        "फिक्स्ड डिपॉजिट (FD) में एकमुश्त राशि निश्चित अवधि के लिए जमा होती है। 5 वर्षीय टैक्स-सेविंग FD को छोड़कर समय से पहले निकासी संभव हो सकती है (दंड लागू हो सकता है)। ABC बैंक की FD दरें शाखा से पुष्टि करें।",
+                        "fixed deposit,fd,fd rate,fd interest,maturity,premature withdrawal,break fd,fd renewal,auto renewal,ఫిక్స్‌డ్ డిపాజిట్,ఎఫ్‌డి,ఎఫ్‌డీ,మెచ్యూరిటీ,ముందస్తు ఉపసంహరణ,फिक्स्ड डिपॉजिट,एफडी,एफडी समय से पहले,समय से पहले निकाल,मैच्योरिटी,समय से पहले निकासी",
+                        "FDs earn fixed-tenure interest with maturity payout or auto-renewal; premature withdrawal is allowed (except 5-year tax-saving FDs). Confirm rates at your branch.",
+                        "FD నిర్ణీత కాలం వడ్డీ, ఆటో-రెన్యువల్ అందిస్తుంది; ముందస్తు ఉపసంహరణకు పెనాల్టీ ఉండవచ్చు. ఖచ్చితమైన రేట్లను బ్రాంచ్‌లో నిర్ధారించండి.",
+                        "FD निश्चित अवधि ब्याज व ऑटो-रिन्यूअल देता है; 5-वर्षीय टैक्स-सेविंग FD छोड़कर समय से पहले निकासी संभव है। दरें शाखा से पुष्टि करें।",
                         "STANDARD_BANKING_PROCEDURE", false, true),
 
                 new SeedItem("DEPOSITS", "DEP_RD_OVERVIEW", "Recurring Deposits (RD) & Savings Interest",
                         "recurring deposit,rd,rd interest,monthly saving,rd maturity,tds,form 15g,15h,రికరింగ్ డిపాజిట్,ఆర్‌డి,ఆర్‌డీ,నెలవారీ పొదుపు,टीडीएस,रिकरिंग डिपॉजिट,आरडी,मासिक बचत",
-                        "A Recurring Deposit (RD) lets you deposit a fixed amount every month and earn compound interest until maturity. Deposit interest above statutory thresholds may attract TDS (eligible customers can submit Form 15G/15H where applicable). Exact ABC Bank RD rates and tenures must be confirmed with the branch.",
-                        "రికరింగ్ డిపాజిట్ (RD) లో ప్రతినెలా నిర్ణీత మొత్తం జమ చేసి మెచ్యూరిటీ వద్ద వడ్డీతో సహా పొందవచ్చు. పరిమితికి మించిన వడ్డీపై TDS వర్తించవచ్చు (అర్హులు ఫారం 15G/15H ఇవ్వవచ్చు). ABC బ్యాంక్ RD రేట్లను బ్రాంచ్‌లో నిర్ధారించండి.",
-                        "रिकरिंग डिपॉजिट (RD) में हर महीने निश्चित राशि जमा करके ब्याज कमाया जा सकता है। सीमा से अधिक ब्याज पर TDS लागू हो सकता है (पात्र ग्राहक फॉर्म 15G/15H दे सकते हैं)। ABC बैंक की RD दरें शाखा से पुष्टि करें।",
+                        "RDs earn compound interest on monthly deposits; TDS may apply (Form 15G/15H for eligible depositors). Confirm exact rates at your branch.",
+                        "RD నెలవారీ డిపాజిట్లపై వడ్డీ ఇస్తుంది; పరిమితికి మించిన వడ్డీపై TDS వర్తించవచ్చు (ఫారం 15G/15H). రేట్లను బ్రాంచ్‌లో నిర్ధారించండి.",
+                        "RD मासिक जमा पर ब्याज देता है; सीमा से अधिक पर TDS लग सकता है (फॉर्म 15G/15H)। दरें शाखा से पुष्टि करें।",
                         "STANDARD_BANKING_PROCEDURE", false, true),
 
                 new SeedItem("DEPOSITS", "DEP_DICGC_INSURANCE", "Deposit Insurance (DICGC)",
@@ -449,7 +489,7 @@ public class BankingKnowledgeService {
                         "STANDARD_BANKING_PROCEDURE", true, true),
 
                 new SeedItem("TRANSACTIONS", "TXN_ACCOUNT_LOAN_STATUS", "Customer-Specific Account, Loan & EMI Status",
-                        "my account status,account active,account frozen,my loan status,loan application status,my emi,dormant account,inoperative account,అకౌంట్ స్టేటస్,ఖాతా స్థితి,లోన్ స్టేటస్,నా ఈఎంఐ,अकाउंट स्टेटस,खाता स्थिति,लोन स्टेटस,मेरी ईएमआई",
+                        "my account status,is my account active,is my account frozen,my loan status,loan application status,my emi,dormant account,inoperative account,అకౌంట్ స్టేటస్,ఖాతా స్థితి,లోన్ స్టేటస్,నా ఈఎంఐ,अकाउंट स्टेटस,खाता स्थिति,लोन स्टेटस,मेरी ईएमआई",
                         "I can check your demo account status and balance only after secure customer authentication. Note: live loan application tracking and personal EMI due schedules are not connected to this demo core-banking system, so please confirm loan status directly with an ABC Bank officer.",
                         "సురక్షిత ధృవీకరణ పూర్తయిన తర్వాతే నేను మీ డెమో ఖాతా స్థితి మరియు బ్యాలెన్స్ చూడగలను. లైవ్ లోన్ అప్లికేషన్ స్టేటస్ ఈ డెమోలో కనెక్ట్ కాలేదు; దయచేసి బ్యాంక్ అధికారితో నిర్ధారించుకోండి.",
                         "सुरक्षित सत्यापन के बाद ही मैं आपके डेमो खाते की स्थिति और बैलेंस देख सकता हूँ। लाइव लोन आवेदन स्थिति इस डेमो में जुड़ी नहीं है; कृपया बैंक अधिकारी से पुष्टि करें।",
@@ -457,7 +497,7 @@ public class BankingKnowledgeService {
 
                 // === H. BANK SERVICES ===
                 new SeedItem("BANK_SERVICES", "SRV_CHEQUE_PASSBOOK", "Cheque Book, Passbook & Standing Instructions",
-                        "cheque book,checkbook,passbook,standing instruction,ecs,mandate,stop cheque,auto pay,చెక్ బుక్,పాస్ బుక్,పాస్‌బుక్,స్టాండింగ్ ఇన్‌స్ట్రక్షన్,ఆటో పే,चेक बुक,पासबुक,स्टैंडिंग इंस्ट्रक्शन,ऑटो पे",
+                        "cheque book,checkbook,passbook,standing instruction,ecs,mandate,stop cheque,stop a cheque,stop cheque payment,cheque payment,auto pay,చెక్ బుక్,పాస్ బుక్,పాస్‌బుక్,స్టాండింగ్ ఇన్‌స్ట్రక్షన్,ఆటో పే,चेक बुक,पासबुक,स्टैंडिंग इंस्ट्रक्शन,ऑटो पे",
                         "You can request a cheque book, update a passbook, stop a cheque payment, or manage standing instructions/auto-pay mandates through ABC Bank's official app, internet banking, or branch. Exact free cheque leaves per year and charges should be confirmed at your branch.",
                         "చెక్ బుక్ అభ్యర్థన, పాస్‌బుక్ అప్డేట్, చెక్ స్టాప్ పేమెంట్ మరియు స్టాండింగ్ ఇన్‌స్ట్రక్షన్/ఆటో-పే కోసం ABC బ్యాంక్ అధికారిక యాప్, నెట్ బ్యాంకింగ్ లేదా బ్రాంచ్‌ను సంప్రదించండి.",
                         "चेक बुक अनुरोध, पासबुक अपडेट, चेक स्टॉप पेमेंट और स्टैंडिंग इंस्ट्रक्शन/ऑटो-पे के लिए आधिकारिक ऐप, नेट बैंकिंग या ABC बैंक शाखा से संपर्क करें।",
@@ -472,9 +512,9 @@ public class BankingKnowledgeService {
 
                 new SeedItem("BANK_SERVICES", "SRV_SUPPORT_OMBUDSMAN", "Customer Support, Grievance Redressal & RBI Ombudsman",
                         "customer care,support,help desk,complaint escalation,not resolved in 30 days,30 days,grievance,rbi ombudsman,ombudsman,nodal officer,30 రోజుల్లో,పరిష్కారం కాకపోతే,కస్టమర్ కేర్,సపోర్ట్,హెల్ప్‌లైన్,ఓంబుడ్స్‌మన్,कस्टमर केयर,सहायता,हेल्पलाइन,लोकपाल",
-                        "I can register a banking complaint ticket directly and track its status by ticket number. In India, if a bank does not resolve your written complaint satisfactorily within 30 days, you may escalate it to the Reserve Bank Integrated Ombudsman Scheme (CMS portal: cms.rbi.org.in).",
-                        "నేను వెంటనే ఫిర్యాదు టికెట్ నమోదు చేసి దాని స్థితిని చూపించగలను. భారతదేశంలో 30 రోజుల్లో బ్యాంక్ పరిష్కారం ఇవ్వకపోతే మీరు RBI ఇంటిగ్రేటెడ్ ఓంబుడ్స్‌మన్ (cms.rbi.org.in) కు ఫిర్యాదు చేయవచ్చు.",
-                        "मैं सीधे शिकायत टिकट दर्ज कर सकता हूँ और स्थिति बता सकता हूँ। भारत में 30 दिनों के भीतर समाधान न मिलने पर आप RBI एकीकृत लोकपाल योजना (cms.rbi.org.in) में शिकायत कर सकते हैं।",
+                        "Unresolved after 30 days? Escalate to the RBI Ombudsman at cms.rbi.org.in.",
+                        "30 రోజుల్లో పరిష్కారం కాకపోతే RBI ఓంబుడ్స్‌మన్ (cms.rbi.org.in) కు ఫిర్యాదు చేయండి.",
+                        "30 दिनों में समाधान न होने पर RBI लोकपाल (cms.rbi.org.in) में शिकायत करें।",
                         "RBI_GUIDANCE", false, false),
 
                 new SeedItem("BANK_SERVICES", "SRV_ACCOUNT_ELIGIBILITY_HELP", "General Account & Loan Eligibility Help",
@@ -493,7 +533,7 @@ public class BankingKnowledgeService {
                         "RBI_GUIDANCE", false, false),
 
                 new SeedItem("SECURITY", "SEC_PHISHING_SAFE_BANKING", "Phishing, Fake Calls & Safe Banking Practices",
-                        "phishing,fake call,fake sms,scam link,apk scam,screen share,anydesk,safe banking,otp scam,ఫిషింగ్,ఫేక్ కాల్,స్కామ్ లింక్,ఓటీపీ స్కామ్,సురక్షిత బ్యాంకింగ్,फिशिंग,फर्जी कॉल,फर्जी लिंक,सुरक्षित बैंकिंग",
+                        "phishing,phishing sms,fake call,fake sms,suspicious call,fraud call,scam call,scam link,apk scam,screen share,anydesk,safe banking,otp scam,otp security,share otp,share cvv,share password,otp over a call,cvv on a phone,password with support,ఫిషింగ్,ఫేక్ కాల్,ఫేక్ sms,లింక్ వచ్చింది,అనుమానాస్పద కాల్,స్కామ్ లింక్,ఓటీపీ స్కామ్,సురక్షిత బ్యాంకింగ్,फिशिंग,फर्जी कॉल,संदिग्ध कॉल,फर्जी लिंक,सुरक्षित बैंकिंग",
                         "Banks never call asking for your OTP, ATM PIN, CVV, password, or to install screen-sharing apps like AnyDesk/TeamViewer. Never click shortened SMS links claiming KYC expiry or account blocking; verify directly through the official bank website, app, or branch.",
                         "బ్యాంకులు ఎప్పుడూ OTP, ATM PIN, CVV, పాస్‌వర్డ్ అడగవు లేదా AnyDesk/TeamViewer వంటి యాప్‌లు ఇన్‌స్టాల్ చేయమని చెప్పవు. KYC గడువు ముగిసిందనే అనుమానాస్పద SMS లింక్‌లను ఎప్పుడూ క్లిక్ చేయకండి.",
                         "बैंक कभी भी OTP, ATM PIN, CVV, पासवर्ड नहीं मांगते और न ही AnyDesk/TeamViewer जैसे ऐप इंस्टॉल करने को कहते हैं। KYC समाप्त होने वाले संदिग्ध SMS लिंक पर कभी क्लिक न करें।",

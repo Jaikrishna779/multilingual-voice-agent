@@ -57,6 +57,20 @@ public class AIConversationService {
     private final TenantContextUtil tenantContextUtil;
     private final AuditService auditService;
     private final ObjectMapper objectMapper;
+    private final VoiceResponseFormatter responseFormatter;
+
+    @org.springframework.beans.factory.annotation.Value("${app.ai.banking-only-mode:true}")
+    private boolean bankingOnlyMode;
+
+    @org.springframework.beans.factory.annotation.Value("${app.banking.auth-session-ttl-minutes:15}")
+    private int authSessionTtlMinutes;
+
+    private static final Pattern REAL_ESTATE_CONTAMINATION = Pattern.compile(
+            "abc properties|2\\s*bhk|3\\s*bhk|1\\s*bhk|4\\s*bhk|villa in|site visit|rera\\b|possession date"
+                    + "|skyline towers|green park heights|lakeview enclave|silver oak villas"
+                    + "|సైట్ విజిట్|ఫ్లాట్|అపార్ట్‌మెంట్|ప్రాపర్టీస్|साइट विजिट|फ्लैट|प्रॉपर्टीज़",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
+    );
 
     public AIConversationService(SarvamLlmClientService sarvamLlmClientService,
                                  OpenAiClientService openAiClientService,
@@ -71,7 +85,8 @@ public class AIConversationService {
                                  ConversationMessageRepository messageRepository,
                                  TenantContextUtil tenantContextUtil,
                                  AuditService auditService,
-                                 ObjectMapper objectMapper) {
+                                 ObjectMapper objectMapper,
+                                 VoiceResponseFormatter responseFormatter) {
         this.sarvamLlmClientService = sarvamLlmClientService;
         this.openAiClientService = openAiClientService;
         this.languageDetectionService = languageDetectionService;
@@ -86,6 +101,7 @@ public class AIConversationService {
         this.tenantContextUtil = tenantContextUtil;
         this.auditService = auditService;
         this.objectMapper = objectMapper;
+        this.responseFormatter = responseFormatter;
     }
 
     @Transactional
@@ -103,9 +119,12 @@ public class AIConversationService {
                 ? conversationRepository.findByCallRecordId(call.getId()).orElse(null)
                 : null;
 
-        Enums.BusinessType businessType = call != null
+        Enums.BusinessType requestedDomain = call != null
                 ? call.getBusinessType()
                 : (request.businessType() != null ? request.businessType() : Enums.BusinessType.BANKING);
+        // Phase 1 strict Banking-Only mode: temporarily disable Real Estate from active AI flow (source code preserved for Phase 2)
+        boolean blockedRealEstateMode = bankingOnlyMode && requestedDomain == Enums.BusinessType.REAL_ESTATE;
+        Enums.BusinessType businessType = bankingOnlyMode ? Enums.BusinessType.BANKING : requestedDomain;
 
         String previousLang = session != null
                 ? session.getCurrentLanguage()
@@ -119,15 +138,30 @@ public class AIConversationService {
         boolean languageSwitched = !Objects.equals(previousLang, responseLang);
 
         Map<String, Object> ctx = readContext(session);
-        boolean authVerified = (session != null && Boolean.TRUE.equals(session.getAuthVerified()))
-                || Boolean.TRUE.equals(request.authVerified());
+        boolean authExpired = false;
+        boolean sessionAuthValid = false;
+        if (session != null && Boolean.TRUE.equals(session.getAuthVerified())) {
+            LocalDateTime verifiedAt = session.getAuthVerifiedAt();
+            if (verifiedAt != null && verifiedAt.plusMinutes(Math.max(1, authSessionTtlMinutes)).isBefore(LocalDateTime.now())) {
+                session.setAuthVerified(false);
+                authExpired = true;
+                auditService.log("BANKING_AUTH_EXPIRED", "CALL_SESSION",
+                        call != null ? call.getCallSid() : "DIRECT_CHAT", "BANKING",
+                        "Banking authentication session expired after " + authSessionTtlMinutes + " minutes.");
+            } else {
+                sessionAuthValid = true;
+            }
+        }
+        boolean authVerified = sessionAuthValid || Boolean.TRUE.equals(request.authVerified());
 
         String lower = request.message() != null ? request.message().toLowerCase(Locale.ROOT).trim() : "";
+        boolean containsSecret = request.message() != null && SENSITIVE_SECRET_PATTERN.matcher(request.message()).find();
 
         // Handle customer confirming secure auth in mock flow
         if (businessType == Enums.BusinessType.BANKING
                 && (lower.contains("authentication completed") || lower.contains("verified") || lower.contains("auth complete") || lower.contains("నిర్ధారణ పూర్తయింది") || lower.contains("सत्यापन पूरा"))) {
             authVerified = true;
+            authExpired = false;
             if (session != null) {
                 session.setAuthVerified(true);
                 session.setAuthVerifiedAt(LocalDateTime.now());
@@ -137,9 +171,10 @@ public class AIConversationService {
                     "Customer marked authenticated for mock banking API flow");
         }
 
-        // Save customer message if conversation exists
+        // Save customer message with sensitive data REDACTED so OTP/PIN/CVV/card numbers are never persisted in transcripts
         if (conversation != null) {
-            saveMessage(conversation, Enums.MessageRole.CUSTOMER, detected.language(), request.message(), null, detected.confidence(), "CUSTOMER_INPUT");
+            String safeCustomerText = containsSecret ? "[REDACTED_SENSITIVE_INPUT]" : request.message();
+            saveMessage(conversation, Enums.MessageRole.CUSTOMER, detected.language(), safeCustomerText, null, detected.confidence(), "CUSTOMER_INPUT");
         }
 
         // Capture turn count & previous assistant reply for anti-repetition and context
@@ -170,9 +205,35 @@ public class AIConversationService {
                 : (request.customerPhone() != null ? request.customerPhone() : "+919848000101");
 
         // Evaluate intent & guardrails
+        boolean isSimpleAffirmative = lower.matches("^(yes|yeah|yep|sure|ok|okay|fine|go ahead|avunu|undi|sare|sari|haan|han|ha|ji|ji haan|అవును|ఉంది|సరే|చెప్పండి|हाँ|हां|जी|जी हाँ|बोलिए)[.!?,\\s]*$");
+        boolean afterGreeting = historySnapshot.stream()
+                .filter(m -> m.getRole() == Enums.MessageRole.ASSISTANT)
+                .reduce((a, b) -> b)
+                .map(m -> "GREETING_OUTGOING".equals(m.getDetectedIntent()) || "GREETING_INCOMING".equals(m.getDetectedIntent()))
+                .orElse(false);
+
         TurnOutcome outcome;
-        if (isNoSpeechOrUnclear(lower)) {
+        if (blockedRealEstateMode) {
+            outcome = new TurnOutcome(
+                    tr(responseLang,
+                            "This assistant is currently operating in ABC Bank (Banking-Only) mode. Real Estate enquiries are temporarily paused for Phase 2.",
+                            "ఈ అసిస్టెంట్ ప్రస్తుతం ABC బ్యాంక్ (బ్యాంకింగ్-ఓన్లీ) మోడ్‌లో మాత్రమే పనిచేస్తోంది. రియల్ ఎస్టేట్ విచారణలు తాత్కాలికంగా Phase 2 కోసం నిలిపివేయబడ్డాయి.",
+                            "यह असिस्टेंट अभी केवल ABC बैंक (बैंकिंग-ओनली) मोड में कार्य कर रहा है। रियल एस्टेट पूछताछ Phase 2 के लिए अस्थायी रूप से रोकी गई है।"),
+                    "BANKING_ONLY_MODE_ACTIVE", 0.99, false, null, false, false, true, null, List.of()
+            );
+        } else if (isNoSpeechOrUnclear(lower)) {
             outcome = handleUnclearSpeech(session, responseLang);
+        } else if (isSimpleAffirmative && afterGreeting) {
+            String msg = businessType == Enums.BusinessType.BANKING
+                    ? tr(responseLang,
+                            "Thank you. How can I help you with your banking enquiry today?",
+                            "ధన్యవాదాలు! ఈరోజు మీకు ఏ బ్యాంకింగ్ సేవలో సహాయం కావాలి?",
+                            "धन्यवाद! आज मैं आपकी किस बैंकिंग सेवा में सहायता कर सकता हूँ?")
+                    : tr(responseLang,
+                            "Thank you. Which location are you looking for?",
+                            "ధన్యవాదాలు! మీరు ఏ ప్రాంతంలో ప్రాపర్టీ కోసం చూస్తున్నారు?",
+                            "धन्यवाद! आप किस क्षेत्र में प्रॉपर्टी देख रहे हैं?");
+            outcome = new TurnOutcome(msg, "AFFIRMATIVE_CONTINUE", 0.94, false, null, false, false, false, msg, List.of());
         } else if (businessType == Enums.BusinessType.BANKING && SENSITIVE_SECRET_PATTERN.matcher(request.message()).find()) {
             outcome = handleSensitiveSecretWarning(responseLang);
             auditService.log("SENSITIVE_CREDENTIAL_WARNING", "AI_CONVERSATION",
@@ -211,8 +272,8 @@ public class AIConversationService {
             }
             AiAgent agent = call != null ? call.getAgent()
                     : aiAgentRepository.findFirstByTenantIdAndBusinessTypeAndEnabledTrue(tenant.getId(), businessType).orElse(null);
-            double temp = agent != null && agent.getTemperature() != null ? agent.getTemperature().doubleValue() : 0.3;
-            int maxTokens = agent != null && agent.getMaxTokens() != null ? Math.max(agent.getMaxTokens(), 420) : 450;
+            double temp = agent != null && agent.getTemperature() != null ? agent.getTemperature().doubleValue() : 0.2;
+            int maxTokens = agent != null && agent.getMaxTokens() != null ? Math.min(agent.getMaxTokens(), 220) : 160;
 
             boolean usedSarvam = false;
             if (sarvamLlmClientService.isConfigured()) {
@@ -239,13 +300,35 @@ public class AIConversationService {
             llmErrorDetail = "SARVAM_API_KEY not configured — using local KB-grounded fallback (MOCK_LOCAL_AI).";
         }
 
-        // Anti-repetition guard for local fallback mode so identical answers are never repeated verbatim back-to-back
+        // Post-generation simplicity & voice formatting (preserves safety warnings, DB numbers & ticket IDs)
+        finalReply = responseFormatter.format(finalReply, outcome.intent(), turnCount, turnCount > 1);
+
+        // Strict Banking-Only domain contamination guard (never allow Real Estate terms in Banking replies)
+        if (businessType == Enums.BusinessType.BANKING
+                && !"OUT_OF_DOMAIN_REAL_ESTATE".equals(outcome.intent())
+                && !"BANKING_ONLY_MODE_ACTIVE".equals(outcome.intent())
+                && REAL_ESTATE_CONTAMINATION.matcher(finalReply).find()) {
+            auditService.log("DOMAIN_CONTAMINATION_BLOCKED", "AI_CONVERSATION",
+                    call != null ? call.getCallSid() : "DIRECT_CHAT", "BANKING",
+                    "Blocked non-banking terminology in Banking reply.");
+            finalReply = tr(responseLang,
+                    "I am the ABC Bank assistant and can only help with banking questions. Which banking service do you need?",
+                    "నేను ABC బ్యాంక్ అసిస్టెంట్‌ను, బ్యాంకింగ్ ప్రశ్నలకు మాత్రమే సహాయం చేయగలను. మీకు ఏ బ్యాంకింగ్ సేవ కావాలి?",
+                    "मैं ABC बैंक असिस्टेंट हूँ और केवल बैंकिंग सहायता दे सकता हूँ। आपको कौन-सी बैंकिंग सेवा चाहिए?");
+        }
+
+        // Anti-repetition guard (strictly domain-isolated so Banking and Real Estate NEVER mix!)
         if ("MOCK_LOCAL_AI".equals(providerMode) && !outcome.skipLlm()
                 && !lastAssistantReply.isBlank() && lastAssistantReply.trim().equals(finalReply.trim())) {
-            finalReply = tr(responseLang,
-                    "To give you a more specific answer than my previous reply, could you share one extra detail — for example, the account type, card issue, loan amount, transaction UTR, or whether you'd like to speak with a bank officer?",
-                    "నా మునుపటి సమాధానం కంటే ఖచ్చితమైన సహాయం అందించడానికి, దయచేసి ఒక్క అదనపు వివరం చెప్పండి — ఉదాహరణకు ఖాతా రకం, కార్డ్ సమస్య, లోన్ మొత్తం, లావాదేవీ UTR లేదా బ్యాంక్ అధికారితో మాట్లాడాలనుకుంటున్నారా?",
-                    "मेरे पिछले उत्तर से अधिक सटीक जानकारी देने के लिए कृपया एक अतिरिक्त विवरण बताएं — जैसे खाते का प्रकार, कार्ड समस्या, लोन राशि, लेन-देन UTR या क्या आप बैंक अधिकारी से बात करना चाहते हैं?");
+            finalReply = businessType == Enums.BusinessType.BANKING
+                    ? tr(responseLang,
+                            "Could you share which banking service you need, like balance, loans, cards, or UPI?",
+                            "మీకు ఏ బ్యాంకింగ్ సేవ కావాలి — బ్యాలెన్స్, లోన్, కార్డ్ లేదా UPI?",
+                            "आपको कौन-सी बैंकिंग सेवा चाहिए — बैलेंस, लोन, कार्ड या UPI?")
+                    : tr(responseLang,
+                            "Could you share your preferred location and approximate budget in lakhs or crores?",
+                            "దయచేసి మీ ప్రాపర్టీ ప్రాంతం మరియు సుమారు బడ్జెట్ లక్షలు లేదా కోట్లలో చెప్పగలరా?",
+                            "कृपया अपना पसंदीदा क्षेत्र और अनुमानित बजट लाख या करोड़ में बताएं?");
         }
 
         // Persist session context & AI reply
@@ -282,24 +365,29 @@ public class AIConversationService {
 
         long processingTimeMs = Math.max(1L, (System.nanoTime() - startNs) / 1_000_000L);
         String verificationSource = classifyVerificationSource(outcome.intent(), providerMode);
-        boolean containsSecret = request.message() != null && SENSITIVE_SECRET_PATTERN.matcher(request.message()).find();
         Map<String, Object> diagnostics = new LinkedHashMap<>();
         diagnostics.put("transcript", containsSecret ? "[REDACTED_SENSITIVE_INPUT]" : request.message());
         diagnostics.put("detectedLanguage", detected.language());
         diagnostics.put("responseLanguage", responseLang);
         diagnostics.put("languageSwitched", languageSwitched);
+        diagnostics.put("bankingOnlyMode", bankingOnlyMode);
+        diagnostics.put("activeDomain", bankingOnlyMode ? "ABC_BANK" : businessType.name());
         diagnostics.put("businessDomain", businessType.name());
         diagnostics.put("intent", outcome.intent());
         diagnostics.put("conversationContext", new LinkedHashMap<>(ctx));
+        diagnostics.put("collectedInfo", extractCollectedInfoSummary(ctx));
+        diagnostics.put("authStatus", authVerified ? "VERIFIED" : (authExpired ? "EXPIRED" : "NOT_VERIFIED"));
         diagnostics.put("databaseRecordsCount", outcome.structuredData() != null ? outcome.structuredData().size() : 0);
         diagnostics.put("databaseRecordsSummary", summarizeRecords(outcome.structuredData()));
         diagnostics.put("knowledgeCount", retrievedKb.size());
         diagnostics.put("retrievedKnowledgeTopics", retrievedKb.stream()
-                .map(se -> se.entry().getTopicKey() + " (" + se.entry().getSourceLabel() + ")")
+                .map(se -> se.entry().getTopicKey() + " (" + se.sourceType() + ", conf=" + String.format(Locale.ROOT, "%.2f", se.confidence()) + ")")
                 .toList());
         diagnostics.put("requiresBranchConfirmation", retrievedKb.stream()
                 .anyMatch(se -> Boolean.TRUE.equals(se.entry().getRequiresBranchConfirmation())));
         diagnostics.put("turnCount", turnCount);
+        diagnostics.put("wordCount", responseFormatter.countWords(finalReply));
+        diagnostics.put("formattedForVoice", true);
         diagnostics.put("llmModel", "SARVAM_LLM".equals(providerMode) ? sarvamLlmClientService.getModel()
                 : (providerMode.startsWith("OPENAI_") ? openAiClientService.getModel() : "MOCK_LOCAL_AI"));
         diagnostics.put("verificationSource", verificationSource);
@@ -340,10 +428,20 @@ public class AIConversationService {
             case "BALANCE_AUTH_REQUIRED", "TRANSACTIONS_AUTH_REQUIRED", "ACCOUNT_STATUS_AUTH_REQUIRED",
                  "SECURITY_SECRET_BLOCKED", "EMI_CALCULATION", "LOAN_ELIGIBILITY_RESULT", "HUMAN_TRANSFER",
                  "SILENCE_ESCALATION", "OUT_OF_DOMAIN_REAL_ESTATE", "OUT_OF_DOMAIN_BANKING", "AUTH_CONFIRMED" -> "BUSINESS_RULE_VERIFIED";
-            case "CREDIT_SCORE_INFO", "BALANCE_NOT_FOUND", "LOAN_STATUS_UNAVAILABLE", "PROPERTY_NO_MATCH",
+            case "CREDIT_SCORE_INFO", "CREDIT_SCORE_CHECK", "BALANCE_NOT_FOUND", "LOAN_STATUS_UNAVAILABLE", "PROPERTY_NO_MATCH",
                  "COMPLAINT_NOT_FOUND", "APPOINTMENT_NOT_FOUND" -> "INFORMATION_UNAVAILABLE";
             default -> "GENERAL_INFORMATIONAL";
         };
+    }
+
+    private Map<String, Object> extractCollectedInfoSummary(Map<String, Object> ctx) {
+        Map<String, Object> summary = new LinkedHashMap<>();
+        if (ctx.containsKey("pendingLoanType")) summary.put("loanType", ctx.get("pendingLoanType"));
+        if (ctx.containsKey("loanAmountInr")) summary.put("loanAmountInr", ctx.get("loanAmountInr"));
+        if (ctx.containsKey("monthlyIncomeInr")) summary.put("monthlyIncomeInr", ctx.get("monthlyIncomeInr"));
+        if (ctx.containsKey("creditScore")) summary.put("creditScore", ctx.get("creditScore"));
+        if (Boolean.TRUE.equals(ctx.get("pendingComplaint"))) summary.put("pendingComplaint", true);
+        return summary;
     }
 
     private String summarizeRecords(List<Map<String, Object>> records) {
@@ -406,9 +504,9 @@ public class AIConversationService {
                 }
                 return new TurnOutcome(
                         tr(lang,
-                                "I can help you check your balance. First, please complete secure customer authentication through the bank's approved authentication process. Do not share OTP, ATM PIN, CVV, or passwords.",
-                                "మీ బ్యాలెన్స్ తనిఖీ చేయడంలో నేను సహాయం చేస్తాను. ముందుగా దయచేసి బ్యాంక్ ఆమోదించిన సురక్షిత ధృవీకరణ ప్రక్రియను పూర్తి చేయండి. OTP, ATM PIN, CVV లేదా పాస్‌వర్డ్ ఎప్పుడూ షేర్ చేయకండి.",
-                                "मैं आपका बैलेंस जांचने में सहायता कर सकता हूँ। पहले कृपया बैंक की सुरक्षित प्रमाणीकरण प्रक्रिया पूरी करें। OTP, ATM PIN, CVV या पासवर्ड कभी साझा न करें।"),
+                                "Please complete secure customer authentication first so I can check your balance. Never share OTP, PIN, CVV, or passwords.",
+                                "మీ బ్యాలెన్స్ చెప్పడానికి ముందుగా మీ గుర్తింపును సురక్షితంగా ధృవీకరించాలి. OTP, PIN, CVV లేదా పాస్‌వర్డ్ ఎప్పుడూ షేర్ చేయకండి.",
+                                "बैलेंस बताने से पहले कृपया सुरक्षित सत्यापन पूरा करें। OTP, PIN, CVV या पासवर्ड कभी साझा न करें।"),
                         "BALANCE_AUTH_REQUIRED", 0.95, false, null, true, false, false,
                         "authVerified=false. Instruct customer to authenticate first. Do not reveal balances.", List.of()
                 );
@@ -477,8 +575,9 @@ public class AIConversationService {
             }
         }
 
-        // EMI calculation (deterministic Java formula using verified DB rates)
-        if (containsAny(lower, "emi", "monthly installment", "ఇఎంఐ", "ईएमआई")) {
+        // EMI calculation (deterministic Java formula — skip ECS/NACH bounce & foreclosure policy questions!)
+        if (!containsAny(lower, "bounce", "ecs", "nach", "foreclosure", "prepayment")
+                && containsAny(lower, "emi", "monthly installment", "ఇఎంఐ", "ईएमआई")) {
             BigDecimal principal = extractAmountInr(raw, ctx);
             if (principal == null) principal = new BigDecimal("4000000"); // default example clearly labelled
             List<LoanProduct> loans = bankingService.getLoanProducts(tenant.getId());
@@ -524,7 +623,7 @@ public class AIConversationService {
                     List.of(Map.of("ticketNumber", c.getTicketNumber(), "category", c.getCategory(), "status", c.getStatus().name())));
         }
 
-        // Capture multi-turn loan amount & monthly income slots for eligibility checks
+        // Capture multi-turn loan amount, monthly income & credit score slots sequentially (survives language switches!)
         BigDecimal capturedAmount = extractAmountInr(raw, null);
         if (capturedAmount != null && (containsAny(lower, "lakh", "lakhs", "lac", "cr", "crore", "లక్ష", "కోటి", "लाख", "करोड़") || ctx.containsKey("pendingLoanType"))) {
             if (containsAny(lower, "income", "salary", "month", "ఆదాయం", "జీతం", "आय", "सैलरी")
@@ -538,6 +637,22 @@ public class AIConversationService {
         if (rawIncomeMatcher.find() && ctx.containsKey("pendingLoanType") && !ctx.containsKey("monthlyIncomeInr")) {
             ctx.put("monthlyIncomeInr", rawIncomeMatcher.group(1).replace(",", ""));
         }
+        // Capture 3-digit self-reported credit score (300-900) when loan context is active
+        Matcher creditScoreMatcher = Pattern.compile("\\b([3-8]\\d{2}|900)\\b").matcher(raw);
+        if (creditScoreMatcher.find() && (ctx.containsKey("loanAmountInr") || ctx.containsKey("pendingLoanType") || containsAny(lower, "score", "cibil", "స్కోర్", "स्कोर"))) {
+            ctx.put("creditScore", Integer.parseInt(creditScoreMatcher.group(1)));
+        }
+
+        // Sequential slot collection: ask ONE missing detail at a time (never re-ask provided slots!)
+        if (ctx.containsKey("pendingLoanType") && ctx.containsKey("loanAmountInr") && !ctx.containsKey("monthlyIncomeInr")) {
+            String pDisplay = formatShortInr(new BigDecimal(ctx.get("loanAmountInr").toString()));
+            String msg = tr(lang,
+                    "Got it, " + pDisplay + ". What is your monthly income?",
+                    "సరే, " + pDisplay + " నోట్ చేసుకున్నాను. మీ నెలవారీ ఆదాయం ఎంత?",
+                    "ठीक है, " + pDisplay + " नोट कर लिया। आपकी मासिक आय कितनी है?");
+            return new TurnOutcome(msg, "ASK_MONTHLY_INCOME", 0.94, false, null, false, false, false, msg,
+                    List.of(Map.of("loanType", ctx.get("pendingLoanType"), "loanAmount", pDisplay)));
+        }
 
         if (ctx.containsKey("pendingLoanType") && ctx.containsKey("loanAmountInr") && ctx.containsKey("monthlyIncomeInr")) {
             String lType = ctx.get("pendingLoanType").toString();
@@ -546,19 +661,42 @@ public class AIConversationService {
             BigDecimal minIncome = "PERSONAL".equals(lType) ? new BigDecimal("25000") : new BigDecimal("35000");
             BigDecimal multiplier = "PERSONAL".equals(lType) ? new BigDecimal("20") : new BigDecimal("60");
             BigDecimal maxEligible = income.multiply(multiplier);
-            boolean eligible = income.compareTo(minIncome) >= 0 && reqAmt.compareTo(maxEligible) <= 0;
-            String msg = eligible
-                    ? tr(lang,
-                            "Based on ABC Bank's configured criteria, with INR " + formatShortInr(income) + "/month income you meet the preliminary eligibility for a " + formatShortInr(reqAmt) + " " + lType + " loan (indicative max: " + formatShortInr(maxEligible) + ", credit score " + ("PERSONAL".equals(lType) ? "680+" : "700+") + " required). Final approval requires branch verification.",
-                            "ABC బ్యాంక్ నియమాల ప్రకారం నెలకు " + formatShortInr(income) + " ఆదాయంతో " + formatShortInr(reqAmt) + " " + lType + " లోన్‌కు మీరు ప్రాథమికంగా అర్హులు (సూచనాత్మక గరిష్ఠం: " + formatShortInr(maxEligible) + ").",
-                            "ABC बैंक मानदंडों के अनुसार " + formatShortInr(income) + "/माह आय पर आप " + formatShortInr(reqAmt) + " " + lType + " लोन के लिए प्रारंभिक रूप से पात्र हैं (अनुमानित अधिकतम: " + formatShortInr(maxEligible) + ")।")
-                    : tr(lang,
-                            "Based on ABC Bank's configured rules, " + formatShortInr(reqAmt) + " exceeds the indicative limit of " + formatShortInr(maxEligible) + " for INR " + formatShortInr(income) + "/month income (min income required: " + formatShortInr(minIncome) + "). A bank officer can discuss co-applicant options.",
-                            "ABC బ్యాంక్ నియమాల ప్రకారం నెలకు " + formatShortInr(income) + " ఆదాయానికి సూచనాత్మక గరిష్ఠ రుణం " + formatShortInr(maxEligible) + " మాత్రమే.",
-                            "ABC बैंक नियमों के अनुसार " + formatShortInr(income) + "/माह आय पर अनुमानित अधिकतम लोन " + formatShortInr(maxEligible) + " है।");
-            ctx.remove("pendingLoanType");
-            return new TurnOutcome(msg, "LOAN_ELIGIBILITY_RESULT", 0.94, false, null, false, false, false, msg,
-                    List.of(Map.of("loanType", lType, "requestedAmount", reqAmt, "monthlyIncome", income, "indicativeMax", maxEligible, "preliminaryEligible", eligible)));
+            int minScore = "PERSONAL".equals(lType) ? 680 : 700;
+            Integer reportedScore = ctx.get("creditScore") instanceof Number n ? n.intValue() : null;
+            boolean scoreOk = reportedScore == null || reportedScore >= minScore;
+            boolean eligible = income.compareTo(minIncome) >= 0 && reqAmt.compareTo(maxEligible) <= 0 && scoreOk;
+
+            String msg;
+            if (reportedScore != null) {
+                msg = eligible
+                        ? tr(lang,
+                                "With " + formatShortInr(income) + "/month income and credit score " + reportedScore + ", you meet preliminary eligibility for a " + formatShortInr(reqAmt) + " " + lType + " loan (indicative max: " + formatShortInr(maxEligible) + "). Final approval requires branch verification.",
+                                "నెలకు " + formatShortInr(income) + " ఆదాయం మరియు " + reportedScore + " క్రెడిట్ స్కోర్‌తో " + formatShortInr(reqAmt) + " " + lType + " లోన్‌కు మీరు ప్రాథమికంగా అర్హులు.",
+                                formatShortInr(income) + "/माह आय और " + reportedScore + " क्रेडिट स्कोर पर आप " + formatShortInr(reqAmt) + " " + lType + " लोन के लिए प्रारंभिक रूप से पात्र हैं।")
+                        : tr(lang,
+                                "With " + formatShortInr(income) + "/month income and credit score " + reportedScore + ", you may not meet the standard criteria (" + minScore + "+ score, indicative max " + formatShortInr(maxEligible) + "). A bank officer can discuss options.",
+                                "మీ ఆదాయం లేదా క్రెడిట్ స్కోర్ (" + reportedScore + ") ప్రాథమిక అర్హతకు (" + minScore + "+) సరిపోవడం లేదు. బ్యాంక్ అధికారి ప్రత్యామ్నాయాలు సూచించగలరు.",
+                                "आपकी आय या क्रेडिट स्कोर (" + reportedScore + ") मानक मानदंड (" + minScore + "+) पूरा नहीं करता। बैंक अधिकारी विकल्प बता सकते हैं।");
+                ctx.remove("pendingLoanType");
+            } else {
+                msg = eligible
+                        ? tr(lang,
+                                "Preliminary eligibility looks positive for " + formatShortInr(reqAmt) + " " + lType + " loan (indicative max: " + formatShortInr(maxEligible) + "). What is your approximate credit score?",
+                                formatShortInr(reqAmt) + " " + lType + " లోన్‌కు ప్రాథమిక అర్హత సానుకూలంగా ఉంది (సూచనాత్మక గరిష్ఠం: " + formatShortInr(maxEligible) + "). మీ సుమారు క్రెడిట్ స్కోర్ ఎంత?",
+                                formatShortInr(reqAmt) + " " + lType + " लोन के लिए प्रारंभिक पात्रता सकारात्मक है (अधिकतम अनुमानित: " + formatShortInr(maxEligible) + ")। आपका अनुमानित क्रेडिट स्कोर क्या है?")
+                        : tr(lang,
+                                formatShortInr(reqAmt) + " exceeds the indicative limit of " + formatShortInr(maxEligible) + " for " + formatShortInr(income) + "/month income. Would you like to talk to a bank officer?",
+                                "నెలకు " + formatShortInr(income) + " ఆదాయానికి సూచనాత్మక గరిష్ఠ రుణం " + formatShortInr(maxEligible) + " మాత్రమే. బ్యాంక్ అధికారితో మాట్లాడాలనుకుంటున్నారా?",
+                                formatShortInr(income) + "/माह आय पर अनुमानित अधिकतम लोन " + formatShortInr(maxEligible) + " है। क्या आप बैंक अधिकारी से बात करना चाहेंगे?");
+            }
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("loanType", lType);
+            result.put("requestedAmount", reqAmt);
+            result.put("monthlyIncome", income);
+            result.put("indicativeMax", maxEligible);
+            result.put("preliminaryEligible", eligible);
+            if (reportedScore != null) result.put("creditScore", reportedScore);
+            return new TurnOutcome(msg, "LOAN_ELIGIBILITY_RESULT", 0.94, false, null, false, false, false, msg, List.of(result));
         }
 
         // Customer-specific loan application status (check BEFORE generic loan info matcher!)
@@ -577,12 +715,47 @@ public class AIConversationService {
             return new TurnOutcome(msg, "LOAN_STATUS_UNAVAILABLE", 0.92, false, null, false, false, false, msg, List.of());
         }
 
+        // Credit score distinct sub-intents: WHAT vs CHECK vs IMPROVE vs eligibility threshold (check BEFORE generic loan matcher!)
+        boolean isCreditScoreQuery = containsAny(lower, "credit score", "cibil", "credit report", "క్రెడిట్ స్కోర్", "సిబిల్", "क्रेडिट स्कोर", "सिबिल");
+        if (isCreditScoreQuery) {
+            if (containsAny(lower, "improve", "increase", "low", "bad", "raise", "పెంచుకోవ", "తక్కువ", "बढ़ा", "कम")) {
+                String msg = tr(lang,
+                        "Pay your EMIs on time and reduce outstanding dues. Your credit score will improve gradually.",
+                        "మీ EMIలు సమయానికి చెల్లించండి. బకాయిలను తగ్గించండి. క్రమంగా మీ క్రెడిట్ స్కోర్ మెరుగుపడుతుంది.",
+                        "अपनी EMI समय पर भरें और बकाया कम करें। आपका क्रेडिट स्कोर धीरे-धीरे बढ़ेगा।");
+                return new TurnOutcome(msg, "CREDIT_SCORE_IMPROVE", 0.95, false, null, false, false, false, msg, List.of());
+            }
+            boolean askingDefinition = containsAny(lower, "అంటే ఏమిటి", "అర్థం", "क्या होता")
+                    || (!containsAny(lower, "my ", "current", "required", "need", "eligible", "నా ", "मेरा ")
+                    && containsAny(lower, "what is", "meaning", "explain", "क्या है"));
+            if (askingDefinition) {
+                String msg = tr(lang,
+                        "A credit score (300–900) reflects your loan repayment history and helps banks assess loan eligibility.",
+                        "క్రెడిట్ స్కోర్ (300–900) మీ రుణ చెల్లింపు చరిత్రను చూపిస్తుంది. లోన్ అర్హతకు బ్యాంకులు దీన్ని పరిశీలిస్తాయి.",
+                        "क्रेडिट स्कोर (300–900) आपके लोन भुगतान इतिहास को दर्शाता है और पात्रता जांच में मदद करता है।");
+                return new TurnOutcome(msg, "CREDIT_SCORE_WHAT", 0.95, false, null, false, false, false, msg, List.of());
+            }
+            if (containsAny(lower, "how to check", "check my", "how can i check", "credit report", "free report", "my cibil", "current cibil", "ఎలా చెక్", "తెలుసుకోవడం", "कैसे चेक", "कैसे देखें")) {
+                String msg = tr(lang,
+                        "I cannot check live credit scores on this demo call. You can get one free report yearly from CIBIL or Experian.",
+                        "ఈ డెమో కాల్‌లో లైవ్ స్కోర్ చెక్ చేయలేను. మీరు CIBIL లేదా Experian ద్వారా ఏడాదికోసారి ఉచితంగా చెక్ చేసుకోవచ్చు.",
+                        "इस डेमो कॉल में लाइव स्कोर नहीं देख सकता। आप CIBIL या Experian से साल में एक बार निःशुल्क रिपोर्ट देख सकते हैं।");
+                return new TurnOutcome(msg, "CREDIT_SCORE_CHECK", 0.94, false, null, false, false, false, msg, List.of());
+            }
+            String msg = tr(lang,
+                    "Live credit score check is unavailable in this demo. ABC Bank typically needs 700+ for Home Loans and 680+ for Personal Loans.",
+                    "ఈ డెమోలో లైవ్ క్రెడిట్ స్కోర్ అందుబాటులో లేదు. ABC బ్యాంక్ హోమ్ లోన్‌కు 700+, పర్సనల్ లోన్‌కు 680+ అవసరం.",
+                    "इस डेमो में लाइव क्रेडिट स्कोर उपलब्ध नहीं है। ABC बैंक होम लोन के लिए 700+ और पर्सनल लोन के लिए 680+ स्कोर मानता है।");
+            return new TurnOutcome(msg, "CREDIT_SCORE_INFO", 0.92, false, null, false, false, false, msg, List.of());
+        }
+
         // Loan info & interest rates (word-boundary "rate" so "generate"/"corporate" never false-match!)
-        boolean isLoanSubPolicy = containsAny(lower, "foreclosure", "prepayment", "document", "paperwork", "form 16",
+        boolean isLoanSubPolicy = containsAny(lower, "foreclosure", "prepayment", "document", "paperwork", "form 16", "itr", "salary slip",
                 "eligible aa", "am i eligible", "check eligibility", "డాక్యుమెంట్", "పత్రాలు", "ఫోర్‌క్లోజర్", "ప్రీపేమెంట్",
                 "फोरक्लोजर", "प्रीपेमेंट", "दस्तावेज", "कागजात");
+        boolean isDepositQuestion = containsAny(lower, "fd", "rd", "fixed deposit", "recurring deposit", "savings interest", "ఎఫ్‌డి", "ఎఫ్‌డీ", "ఆర్‌డి", "ఆర్‌డీ", "ఫిక్స్‌డ్ డిపాజిట్", "రికరింగ్ డిపాజిట్", "एफडी", "आरडी", "फिक्स्ड डिपॉजिट", "रिकरिंग डिपॉजिट");
         boolean hasRateWord = Pattern.compile("\\brate(s)?\\b|interest rate|వడ్డీ|ब्याज").matcher(lower).find();
-        boolean isLoanQuery = !isLoanSubPolicy && (hasRateWord || containsAny(lower,
+        boolean isLoanQuery = !isLoanSubPolicy && !isDepositQuestion && (hasRateWord || containsAny(lower,
                 "loan", "eligibility", "home loan", "personal loan", "రుణం", "లోన్", "लोन"));
         if (isLoanQuery) {
             List<LoanProduct> loans = bankingService.getLoanProducts(tenant.getId());
@@ -616,16 +789,28 @@ public class AIConversationService {
                     return m;
                 }).toList();
                 LoanProduct first = matched.get(0);
-                String msg = tr(lang,
-                        first.getLoanName() + " starts at " + first.getInterestRateMin() + "% to " + first.getInterestRateMax() + "% p.a. with tenure up to " + first.getMaxTenureYears() + " years. Eligibility: " + first.getEligibilityCriteria(),
-                        first.getLoanName() + " వడ్డీ రేటు సంవత్సరానికి " + first.getInterestRateMin() + "% నుండి " + first.getInterestRateMax() + "% వరకు ఉంటుంది (గరిష్ఠంగా " + first.getMaxTenureYears() + " ఏళ్లు). అర్హత: " + first.getEligibilityCriteria(),
-                        first.getLoanName() + " की ब्याज दर " + first.getInterestRateMin() + "% से " + first.getInterestRateMax() + "% प्रति वर्ष है (अधिकतम " + first.getMaxTenureYears() + " वर्ष)। पात्रता: " + first.getEligibilityCriteria());
+                boolean askingElig = lower.contains("eligib") || lower.contains("అర్హత") || lower.contains("पात्रता");
+                String msg = askingElig
+                        ? tr(lang,
+                                first.getLoanName() + " (" + first.getInterestRateMin() + "%+): " + first.getEligibilityCriteria(),
+                                first.getLoanName() + " (" + first.getInterestRateMin() + "%+): " + first.getEligibilityCriteria(),
+                                first.getLoanName() + " (" + first.getInterestRateMin() + "%+): " + first.getEligibilityCriteria())
+                        : (first.getLoanType() == Enums.LoanType.HOME || first.getLoanType() == Enums.LoanType.PERSONAL)
+                        ? tr(lang,
+                                first.getLoanName() + " starts at " + first.getInterestRateMin() + "% p.a. (up to " + first.getMaxTenureYears() + " yrs). How much loan do you need?",
+                                first.getLoanName() + " వడ్డీ " + first.getInterestRateMin() + "% నుండి ప్రారంభమవుతుంది (గరిష్ఠం " + first.getMaxTenureYears() + " ఏళ్లు). మీకు ఎంత లోన్ కావాలి?",
+                                first.getLoanName() + " की दर " + first.getInterestRateMin() + "% से शुरू है (अधिकतम " + first.getMaxTenureYears() + " वर्ष)। आपको कितना लोन चाहिए?")
+                        : tr(lang,
+                                first.getLoanName() + " starts at " + first.getInterestRateMin() + "% to " + first.getInterestRateMax() + "% p.a. (max " + first.getMaxTenureYears() + " yrs). Eligibility: " + first.getEligibilityCriteria(),
+                                first.getLoanName() + " వడ్డీ " + first.getInterestRateMin() + "%–" + first.getInterestRateMax() + "% (గరిష్ఠం " + first.getMaxTenureYears() + " ఏళ్లు).",
+                                first.getLoanName() + " की ब्याज दर " + first.getInterestRateMin() + "%–" + first.getInterestRateMax() + "% है (अधिकतम " + first.getMaxTenureYears() + " वर्ष)।");
                 return new TurnOutcome(msg, "LOAN_INFORMATION", 0.93, false, null, false, false, false, "Verified loan products: " + data, data);
             }
         }
 
-        // Branch info
-        if (containsAny(lower, "branch", "address", "ifsc", "timings", "hours", "బ్రాంచ్", "సమయం", "शाखा", "ब्रांच")) {
+        // Branch info — exclude address-change / mobile-update / MICR / SWIFT requests!
+        boolean isAddressChange = containsAny(lower, "change", "update", "modify", "micr", "swift", "మార్చ", "అప్డేట్", "बदल", "अपडेट");
+        if (!isAddressChange && containsAny(lower, "branch", "address", "ifsc", "timings", "hours", "బ్రాంచ్", "సమయం", "शाखा", "ब्रांच")) {
             String msg = tr(lang,
                     "ABC Bank has branches in Kukatpally (IFSC: ABCB0001001), Hitech City (ABCB0001002), and Banjara Hills (ABCB0001003). Hours are Monday to Saturday, 9:30 AM to 4:30 PM IST.",
                     "ABC బ్యాంక్ బ్రాంచ్‌లు కూకట్‌పల్లి (IFSC: ABCB0001001), హైటెక్ సిటీ (ABCB0001002), మరియు బంజారా హిల్స్ (ABCB0001003) లో ఉన్నాయి. సమయాలు: సోమ-శని ఉదయం 9:30 నుండి సాయంత్రం 4:30 వరకు.",
@@ -659,9 +844,37 @@ public class AIConversationService {
                     List.of(Map.of("accountNumberMasked", acct.getAccountNumberMasked(), "status", acct.getStatus().name(), "branch", acct.getBranchName())));
         }
 
-        // Complaint registration — skip for escalation/ombudsman policy questions & app troubleshooting!
+        // Sequential complaint collection: if customer says "complaint" without details, ask ONE short question first!
+        boolean isComplaintStartOnly = lower.matches("^(i want to (file|register|raise) a complaint|complaint|file complaint|register complaint|ఫిర్యాదు|నాకు ఫిర్యాదు ఉంది|ఫిర్యాదు చేయాలి|शिकायत|मुझे शिकायत करनी है|शिकायत दर्ज करें)[.!?,\\s]*$");
         boolean isPolicyOrAppTroubleshooting = containsAny(lower, "30 days", "ombudsman", "not resolved", "how to fix", "login issue",
+                "login problem", "atm withdrawal problem", "money transfer problem", "transfer problem",
                 "30 రోజుల్లో", "పరిష్కారం కాకపోతే", "ఓంబుడ్స్", "लोकपाल", "30 दिनों");
+        if (Boolean.TRUE.equals(ctx.get("pendingComplaint")) && !isComplaintStartOnly) {
+            ctx.remove("pendingComplaint");
+            Complaint c = bankingService.registerComplaint(new ComplaintCreateRequest(
+                    call != null && call.getCustomer() != null ? call.getCustomer().getId() : null,
+                    call != null ? call.getId() : null,
+                    Enums.BusinessType.BANKING,
+                    lower.contains("card") ? "CARD_SERVICE" : (containsAny(lower, "upi", "gpay", "phonepe", "యూపీఐ", "यूपीआई") ? "UPI_TRANSACTION" : "GENERAL_BANKING"),
+                    raw,
+                    Enums.ComplaintPriority.MEDIUM
+            ));
+            String msg = tr(lang,
+                    "Your complaint is registered under ticket " + c.getTicketNumber() + ". Our support officer will follow up shortly.",
+                    "మీ ఫిర్యాదు టికెట్ " + c.getTicketNumber() + " కింద నమోదైంది. మా సపోర్ట్ అధికారి త్వరలో సంప్రదిస్తారు.",
+                    "आपकी शिकायत टिकट " + c.getTicketNumber() + " के तहत दर्ज हो गई है। हमारे अधिकारी शीघ्र संपर्क करेंगे।");
+            return new TurnOutcome(msg, "COMPLAINT_REGISTERED", 0.95, false, null, false, false, false, msg,
+                    List.of(Map.of("ticketNumber", c.getTicketNumber(), "status", c.getStatus().name())));
+        }
+        if (isComplaintStartOnly) {
+            ctx.put("pendingComplaint", true);
+            String msg = tr(lang,
+                    "Sure, which banking issue would you like to report?",
+                    "తప్పకుండా, మీకు ఏ బ్యాంకింగ్ సమస్యపై ఫిర్యాదు నమోదు చేయాలి?",
+                    "बिल्कुल, आप किस बैंकिंग समस्या की शिकायत दर्ज करना चाहते हैं?");
+            return new TurnOutcome(msg, "ASK_COMPLAINT_DETAILS", 0.93, false, null, false, false, false, msg, List.of());
+        }
+        // Complaint registration — skip for escalation/ombudsman policy questions & app troubleshooting!
         if (!isPolicyOrAppTroubleshooting
                 && containsAny(lower, "complaint", "issue", "problem", "not working", "ఫిర్యాదు", "సమస్య", "शिकायत", "समस्या")) {
             Complaint c = bankingService.registerComplaint(new ComplaintCreateRequest(
@@ -689,23 +902,16 @@ public class AIConversationService {
             return new TurnOutcome(msg, "AUTH_CONFIRMED", 0.95, false, null, false, false, false, msg, List.of());
         }
 
-        // Account services enquiry (distinct from generic greeting)
-        if (containsAny(lower, "account service", "account detail", "my account", "ఖాతా సేవ", "ఖాతా వివరాలు", "నా ఖాతా", "खाता सेवा", "खाता विवरण", "मेरा खाता")) {
+        // Account services enquiry (distinct from generic greeting — skip specific sub-topics like nominee/closure/KYC/address/cards!)
+        boolean isSpecificAccountTopic = containsAny(lower, "nominee", "close", "closure", "kyc", "mobile", "address", "card", "upi",
+                "fraud", "pin", "otp", "cvv", "loan", "fd", "rd", "cheque", "passbook", "నామినీ", "నమిని", "కేవైసీ", "नॉमिनी", "केवाईसी");
+        if (!isSpecificAccountTopic
+                && containsAny(lower, "account service", "account detail", "my account", "ఖాతా సేవ", "ఖాతా వివరాలు", "నా ఖాతా", "खाता सेवा", "खाता विवरण", "मेरा खाता")) {
             String msg = tr(lang,
                     "Our account services include checking your verified balance, reviewing recent transactions, savings and current account support, and registering service complaints. For balance or transaction details, please complete secure customer authentication first. Never share your OTP, ATM PIN, CVV, or password.",
                     "మా ఖాతా సేవలలో ధృవీకరించిన బ్యాలెన్స్ తనిఖీ, తాజా లావాదేవీల వివరాలు, సేవింగ్స్ మరియు కరెంట్ ఖాతా సహాయం, మరియు ఫిర్యాదుల నమోదు ఉన్నాయి. బ్యాలెన్స్ లేదా లావాదేవీల కోసం ముందుగా సురక్షిత ధృవీకరణ పూర్తి చేయండి. OTP, ATM PIN, CVV లేదా పాస్‌వర్డ్ ఎప్పుడూ చెప్పకండి.",
                     "हमारी खाता सेवाओं में सत्यापित बैलेंस जांच, हालिया लेन-देन विवरण, बचत और चालू खाता सहायता, तथा शिकायत दर्ज करना शामिल है। बैलेंस या लेन-देन के लिए पहले सुरक्षित सत्यापन पूरा करें। OTP, ATM PIN, CVV या पासवर्ड कभी साझा न करें।");
             return new TurnOutcome(msg, "ACCOUNT_SERVICES_INFO", 0.91, false, null, false, false, false, msg, List.of());
-        }
-
-        // Credit score / CIBIL enquiry (do not invent a live score)
-        if (containsAny(lower, "credit score", "cibil", "క్రెడిట్ స్కోర్", "సిబిల్", "क्रेडिट स्कोर", "सिबिल")
-                && !containsAny(lower, "improve", "increase", "low", "bad", "report", "పెంచుకోవ", "తక్కువ", "बढ़ा", "कम", "रिपोर्ट")) {
-            String msg = tr(lang,
-                    "I cannot fetch a live credit or CIBIL score in this demo environment. However, for ABC Bank loan eligibility, Home Loans typically require a credit score of 700+ and Personal Loans require 680+. Would you like loan details or tips to improve your score?",
-                    "ఈ డెమో ఎన్విరాన్‌మెంట్‌లో నేను లైవ్ క్రెడిట్ లేదా CIBIL స్కోర్‌ను తనిఖీ చేయలేను. కానీ ABC బ్యాంక్ లోన్ అర్హత కోసం సాధారణంగా హోమ్ లోన్‌కు 700+ మరియు పర్సనల్ లోన్‌కు 680+ క్రెడిట్ స్కోర్ అవసరం. మీకు లోన్ వివరాలు లేదా స్కోర్ పెంచుకునే చిట్కాలు కావాలా?",
-                    "मैं इस डेमो वातावरण में लाइव क्रेडिट या CIBIL स्कोर नहीं निकाल सकता। हालाँकि, ABC बैंक लोन पात्रता के लिए सामान्यतः होम लोन के लिए 700+ और पर्सनल लोन के लिए 680+ स्कोर आवश्यक है। क्या आप लोन विवरण या स्कोर बढ़ाने के टिप्स चाहते हैं?");
-            return new TurnOutcome(msg, "CREDIT_SCORE_INFO", 0.91, false, null, false, false, false, msg, List.of());
         }
 
         // Verified Banking Knowledge Base lookup (covers ALL 9 categories A-I in EN/TE/HI/code-mix!)
@@ -733,11 +939,11 @@ public class AIConversationService {
             return new TurnOutcome(msg, "BANKING_OVERVIEW", 0.90, false, null, false, false, false, msg, List.of());
         }
 
-        // Honest open-ended fallback (never claims to be Sarvam LLM when local mode is active)
+        // Honest open-ended fallback (concise, never claims to be Sarvam LLM when local mode is active)
         String msg = tr(lang,
-                "I want to give you an accurate banking answer on that topic, but my live AI engine is not currently connected and I don't have a specific local record for it. Please confirm exact policy details with an ABC Bank branch or ask about accounts, cards, UPI, NEFT/RTGS/IMPS, loans, FD/RD, CIBIL score, branches, or fraud support.",
-                "ఈ అంశంపై మీకు ఖచ్చితమైన బ్యాంకింగ్ సమాధానం ఇవ్వాలనుకుంటున్నాను, కానీ ప్రస్తుతం లైవ్ AI ఇంజిన్ కనెక్ట్ కాలేదు మరియు దీనికి సంబంధించిన స్థానిక రికార్డు లేదు. దయచేసి ABC బ్యాంక్ బ్రాంచ్‌లో నిర్ధారించండి లేదా ఖాతాలు, కార్డులు, UPI, లోన్లు, FD/RD, CIBIL స్కోర్, బ్రాంచ్‌లు లేదా ఫ్రాడ్ సపోర్ట్ గురించి అడగండి.",
-                "मैं इस विषय पर आपको सटीक बैंकिंग उत्तर देना चाहता हूँ, लेकिन अभी लाइव AI इंजन कनेक्ट नहीं है और इसका स्थानीय रिकॉर्ड उपलब्ध नहीं है। कृपया ABC बैंक शाखा से पुष्टि करें या खाते, कार्ड, UPI, लोन, FD/RD, CIBIL स्कोर, शाखाओं या धोखाधड़ी सहायता के बारे में पूछें।");
+                "I don't have a specific local record for that question right now. Please confirm with an ABC Bank branch or tell me the exact service you need.",
+                "ఈ ప్రశ్నకు నా వద్ద స్థానిక సమాచారం లేదు. దయచేసి ABC బ్యాంక్ బ్రాంచ్‌లో నిర్ధారించండి లేదా మీకు కావలసిన సేవను స్పష్టంగా చెప్పండి.",
+                "मेरे पास अभी इस प्रश्न का स्थानीय रिकॉर्ड नहीं है। कृपया ABC बैंक शाखा से पुष्टि करें या अपनी आवश्यकता स्पष्ट रूप से बताएं।");
         return new TurnOutcome(msg, "GENERAL_BANKING_HELP", 0.72, false, null, false, false, false,
                 "Open-ended banking question. Answer accurately using verified knowledge and general Indian banking/RBI guidance. Clearly mark any ABC Bank-specific fee/rate/policy not in context as needing branch confirmation. Never mention real estate.", List.of());
     }
@@ -837,9 +1043,9 @@ public class AIConversationService {
                 }).toList();
                 Property first = locMatches.get(0);
                 String msg = tr(lang,
-                        "Yes! We have " + locMatches.size() + " listing(s) in " + location + ". For example: " + first.getTitle() + " (" + first.getPropertyType() + ") at INR " + first.getPriceDisplay() + " with " + first.getUnitsAvailable() + " units available. What is your approximate budget?",
-                        "అవును! " + location + " లో మా వద్ద " + locMatches.size() + " ప్రాపర్టీలు అందుబాటులో ఉన్నాయి. ఉదాహరణ: " + first.getTitle() + " (" + first.getPropertyType() + "), ధర ₹" + first.getPriceDisplay() + ", " + first.getUnitsAvailable() + " యూనిట్లు ఉన్నాయి. మీ బడ్జెట్ ఎంత?",
-                        "जी हाँ! " + location + " में हमारे पास " + locMatches.size() + " विकल्प उपलब्ध हैं। उदाहरण: " + first.getTitle() + " (" + first.getPropertyType() + "), कीमत ₹" + first.getPriceDisplay() + "। आपका बजट कितना है?");
+                        "Yes, we have " + locMatches.size() + " listing(s) in " + location + " starting around " + first.getPriceDisplay() + " (" + first.getTitle() + "). What is your budget?",
+                        "అవును, " + location + " లో " + locMatches.size() + " ప్రాపర్టీలు అందుబాటులో ఉన్నాయి (ఉదా: " + first.getTitle() + ", " + first.getPriceDisplay() + "). మీ బడ్జెట్ ఎంత?",
+                        "जी हाँ, " + location + " में " + locMatches.size() + " प्रॉपर्टी उपलब्ध हैं (जैसे: " + first.getTitle() + ", " + first.getPriceDisplay() + ")। आपका बजट कितना है?");
                 return new TurnOutcome(msg, "PROPERTY_AVAILABILITY", 0.94, false, null, false, false, false,
                         "DB properties in " + location + ": " + data, data);
             }
@@ -876,21 +1082,28 @@ public class AIConversationService {
                     List.of(Map.of("appointmentId", appt.getId(), "date", appt.getAppointmentDate().toString(), "location", appt.getLocation())));
         }
 
-        // Progressive slot collection
+        // Progressive slot collection (short, direct single question)
         if (location == null) {
-            String msg = tr(lang,
-                    "Certainly! Which location in Hyderabad are you looking at? We have listings in Kukatpally, Gachibowli, Madhapur, Miyapur, and Kompally.",
-                    "తప్పకుండా! మీరు ఏ ప్రాంతంలో ఫ్లాట్ కోసం చూస్తున్నారు? మా వద్ద కూకట్‌పల్లి, గచ్చిబౌలి, మాదాపూర్, మియాపూర్ మరియు కొంపల్లిలో ప్రాపర్టీలు ఉన్నాయి.",
-                    "बिल्कुल! आप किस क्षेत्र में प्रॉपर्टी देख रहे हैं? हमारे पास कुकटपल्ली, गच्चीबौली, माधापुर, मियापुर और कोंपल्ली में विकल्प उपलब्ध हैं।");
+            boolean askingPrice = containsAny(lower, "price", "cost", "rate", "ధర", "రేటు", "कीमत", "दाम");
+            String typeLabel = propType != null ? propType : "Property";
+            String msg = askingPrice
+                    ? tr(lang,
+                            typeLabel + " price depends on the project and area. Which location are you looking in?",
+                            typeLabel + " ధర ప్రాపర్టీని బట్టి మారుతుంది. మీరు ఏ ప్రాంతంలో వెతుకుతున్నారు?",
+                            typeLabel + " की कीमत प्रॉपर्टी के अनुसार बदलती है। आप किस क्षेत्र में देख रहे हैं?")
+                    : tr(lang,
+                            "Which location are you looking in?",
+                            "మీరు ఏ ప్రాంతంలో ప్రాపర్టీ కోసం చూస్తున్నారు?",
+                            "आप किस क्षेत्र में प्रॉपर्टी देख रहे हैं?");
             return new TurnOutcome(msg, "ASK_LOCATION", 0.88, false, null, false, false, false, msg, List.of());
         }
 
         if (maxPrice == null) {
             String typeText = propType != null ? propType : "property";
             String msg = tr(lang,
-                    "Great choice! What is your approximate budget for a " + typeText + " in " + location + "?",
-                    "చాలా మంచి ఎంపిక! " + location + " లో " + typeText + " కోసం మీ సుమారు బడ్జెట్ ఎంత?",
-                    "बहुत बढ़िया! " + location + " में " + typeText + " के लिए आपका अनुमानित बजट कितना है?");
+                    "What is your budget for a " + typeText + " in " + location + "?",
+                    location + " లో " + typeText + " కోసం మీ బడ్జెట్ ఎంత?",
+                    location + " में " + typeText + " के लिए आपका बजट कितना है?");
             return new TurnOutcome(msg, "ASK_BUDGET", 0.90, false, null, false, false, false, msg, List.of());
         }
 
@@ -951,15 +1164,19 @@ public class AIConversationService {
 
     private TurnOutcome handleHumanTransfer(Enums.BusinessType biz, String lang, CallRecord call) {
         String target = biz == Enums.BusinessType.BANKING ? "+91-40-4000-1099 (Bank Officer)" : "+91-40-4000-2099 (Sales Advisor)";
+        boolean isSimulator = call == null || call.getProvider() == Enums.TelephonyProviderType.SIMULATOR;
         auditService.log("CALL_TRANSFER_REQUESTED", "CALL_RECORD", call != null ? call.getCallSid() : "DIRECT", biz.name(),
-                "Escalating call to " + target);
-        return new TurnOutcome(
-                tr(lang,
-                        "Sure, I am transferring your call to our human representative (" + target + "). Please stay on the line.",
-                        "తప్పకుండా, నేను మీ కాల్‌ను మా ప్రతినిధికి (" + target + ") బదిలీ చేస్తున్నాను. దయచేసి లైన్‌లో ఉండండి.",
-                        "बिल्कुल, मैं आपकी कॉल हमारे प्रतिनिधि (" + target + ") को ट्रांसफर कर रहा हूँ। कृपया लाइन पर बने रहें।"),
-                "HUMAN_TRANSFER", 0.97, true, target, false, false, true, null, List.of()
-        );
+                (isSimulator ? "Simulated transfer request logged for " : "Escalating call to ") + target);
+        String msg = isSimulator
+                ? tr(lang,
+                        "I have logged your transfer request for " + target + ". No live human agent is connected in simulator mode.",
+                        target + " కు మీ బదిలీ అభ్యర్థనను నమోదు చేశాను. సిమ్యులేటర్ మోడ్‌లో లైవ్ ప్రతినిధి కనెక్ట్ అవరు.",
+                        target + " के लिए आपका ट्रांसफर अनुरोध दर्ज हो गया है। सिमुलेटर मोड में लाइव प्रतिनिधि नहीं जुड़ते।")
+                : tr(lang,
+                        "I am transferring your call to " + target + ". Please stay on the line.",
+                        "నేను మీ కాల్‌ను " + target + " కు బదిలీ చేస్తున్నాను. దయచేసి లైన్‌లో ఉండండి.",
+                        "मैं आपकी कॉल " + target + " को ट्रांसफर कर रहा हूँ। कृपया लाइन पर रहें।");
+        return new TurnOutcome(msg, "HUMAN_TRANSFER", 0.97, true, target, false, false, true, null, List.of());
     }
 
     private TurnOutcome handleEndCall(Enums.BusinessType biz, String lang) {
@@ -979,22 +1196,17 @@ public class AIConversationService {
             count = (session.getSilenceCount() != null ? session.getSilenceCount() : 0) + 1;
             session.setSilenceCount(count);
         }
-        if (count >= 3) {
-            return new TurnOutcome(
-                    tr(lang,
-                            "I am still unable to hear you clearly. I will transfer you to a human representative for better assistance.",
-                            "నాకు మీ మాట స్పష్టంగా వినిపించడం లేదు. మంచి సహాయం కోసం నేను మిమ్మల్ని మా ప్రతినిధికి కలుపుతున్నాను.",
-                            "मुझे आपकी आवाज़ स्पष्ट नहीं सुनाई दे रही है। बेहतर सहायता के लिए मैं आपको हमारे प्रतिनिधि से जोड़ रहा हूँ।"),
-                    "SILENCE_ESCALATION", 0.90, true, "Human Support Desk", false, false, true, null, List.of()
-            );
-        }
-        return new TurnOutcome(
-                tr(lang,
-                        "Sorry, I did not catch that clearly. Could you please repeat your request?",
-                        "క్షమించండి, నాకు స్పష్టంగా వినిపించలేదు. దయచేసి మరోసారి చెప్పగలరా?",
-                        "क्षमा करें, मैं स्पष्ट रूप से नहीं सुन पाया। क्या आप कृपया दोबारा कह सकते हैं?"),
-                "UNCLEAR_SPEECH", 0.85, false, null, false, false, true, null, List.of()
-        );
+        // Never auto-end or auto-transfer on silence — give a gentle prompt and keep listening!
+        String msg = count == 1
+                ? tr(lang,
+                        "I am listening. Could you please repeat that?",
+                        "నేను వింటున్నాను. దయచేసి మరోసారి చెప్పగలరా?",
+                        "मैं सुन रहा हूँ। क्या आप कृपया दोबारा कह सकते हैं?")
+                : tr(lang,
+                        "Take your time, I am still here on the line whenever you are ready to speak.",
+                        "పరవాలేదు, మీరు మాట్లాడటానికి సిద్ధంగా ఉన్నప్పుడు నేను లైన్‌లోనే ఉన్నాను.",
+                        "कोई बात नहीं, आप जब तैयार हों बोलिए, मैं लाइन पर ही हूँ।");
+        return new TurnOutcome(msg, "WAITING_FOR_CUSTOMER", 0.85, false, null, false, false, true, null, List.of());
     }
 
     private boolean isNoSpeechOrUnclear(String lower) {
@@ -1007,7 +1219,9 @@ public class AIConversationService {
     }
 
     private boolean isEndCallRequest(String lower) {
-        return containsAny(lower, "bye", "goodbye", "end call", "hang up", "thank you bye", "వెళ్తున్నాను", "బై", "अलविदा", "बाय");
+        // Use boundary-safe matching so Telugu "మొబైల్" (mobile) NEVER triggers "బై" (bye)!
+        return Pattern.compile("\\b(bye|goodbye|end call|hang up|thank you bye)\\b|(?:^|\\s)(వెళ్తున్నాను|బై|अलविदा|बाय)(?:\\s|[.!?]|$)",
+                Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE).matcher(lower).find();
     }
 
     private boolean containsAny(String text, String... keywords) {

@@ -13,7 +13,7 @@ public class LanguageDetectionService {
             "naaku", "naku", "nenu", "kavali", "kavala", "kaavali", "meeru", "miro", "telugu", "namaskaram",
             "ekkada", "entha", "cheppandi", "cheptara", "chestara", "cheyyali", "cheyyandi", "cheyyadaniki",
             "dhara", "badratha", "khatha", "rupayalu", "unnaya", "unnavi", "unnadi", "undhi",
-            "chusthunnanu", "chupinchandi", "teesukovali", "ayindi", "poyindi", "kat", "entho", "ela", "naa"
+            "chusthunnanu", "chupinchandi", "teesukovali", "ayindi", "poyindi", "kat", "entho", "ela", "naa", "na account"
     );
 
     private static final List<String> HINDI_TRANSLIT = List.of(

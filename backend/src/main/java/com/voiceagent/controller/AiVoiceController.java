@@ -18,17 +18,20 @@ public class AiVoiceController {
     private final SpeechToTextService speechToTextService;
     private final TextToSpeechService textToSpeechService;
     private final com.voiceagent.ai.SarvamLlmClientService sarvamLlmClientService;
+    private final boolean bankingOnlyMode;
 
     public AiVoiceController(AIConversationService conversationService,
                              LanguageDetectionService languageDetectionService,
                              SpeechToTextService speechToTextService,
                              TextToSpeechService textToSpeechService,
-                             com.voiceagent.ai.SarvamLlmClientService sarvamLlmClientService) {
+                             com.voiceagent.ai.SarvamLlmClientService sarvamLlmClientService,
+                             @org.springframework.beans.factory.annotation.Value("${app.ai.banking-only-mode:true}") boolean bankingOnlyMode) {
         this.conversationService = conversationService;
         this.languageDetectionService = languageDetectionService;
         this.speechToTextService = speechToTextService;
         this.textToSpeechService = textToSpeechService;
         this.sarvamLlmClientService = sarvamLlmClientService;
+        this.bankingOnlyMode = bankingOnlyMode;
     }
 
     @PostMapping("/chat")
@@ -82,6 +85,8 @@ public class AiVoiceController {
         status.put("sarvamLlmConfigured", sarvamLlmClientService.isConfigured());
         status.put("sarvamLlmModel", sarvamLlmClientService.getModel());
         status.put("activeLlmProvider", sarvamLlmClientService.isConfigured() ? "SARVAM_LLM" : "MOCK_LOCAL_AI");
+        status.put("bankingOnlyMode", bankingOnlyMode);
+        status.put("activeDomain", bankingOnlyMode ? "ABC_BANK" : "MULTI_DOMAIN");
         return status;
     }
 }

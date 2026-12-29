@@ -22,6 +22,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest
 @AutoConfigureMockMvc
 @ActiveProfiles("h2")
+@org.springframework.test.context.TestPropertySource(properties = "app.ai.banking-only-mode=false")
 class VoiceAgentApplicationTests {
 
     @Autowired private MockMvc mockMvc;

@@ -35,12 +35,15 @@ management:
 app:
   security:
     require-auth: ${APP_REQUIRE_AUTH:true}
+  banking:
+    auth-session-ttl-minutes: ${BANKING_AUTH_SESSION_TTL_MINUTES:15}
   jwt:
     secret: ${JWT_SECRET:local-dev-change-this-to-a-strong-256-bit-secret-key-for-voice-agent-2026}
     expiration-ms: ${JWT_EXPIRATION_MS:86400000}
   cors:
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://127.0.0.1:5173}
   ai:
+    banking-only-mode: ${BANKING_ONLY_MODE:true}
     openai:
       api-key: ${OPENAI_API_KEY:}
       model: ${OPENAI_MODEL:gpt-4o-mini}

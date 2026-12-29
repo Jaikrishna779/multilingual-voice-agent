@@ -1,7 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Mic, MicOff, PhoneCall, PhoneOutgoing, PhoneOff, Send,
-  ShieldCheck, UserCheck, Volume2
+  ShieldCheck, UserCheck, Volume2, Radio
 } from 'lucide-react'
 import api from '../../services/api'
 import {
@@ -16,35 +16,43 @@ import {
   stopAllSpeech,
   waitForVoices,
 } from '../../utils/speechSynthesisManager'
+import {
+  VOICE_STATES,
+  VOICE_STATE_META,
+  canResumeListening,
+  shouldAcceptTranscript,
+  transitionVoiceState,
+} from '../../utils/voiceCallStateMachine'
+import {
+  AutoVoiceListener,
+  isSpeechRecognitionSupported,
+} from '../../utils/autoVoiceListener'
 
 const SAMPLE_PROMPTS = {
   BANKING: [
     { label: 'Balance (Auth Gate)', text: 'I want to check my balance' },
     { label: 'Complete Auth', text: 'Authentication completed' },
     { label: 'Home Loan Rate', text: 'What is the home loan interest rate?' },
-    { label: 'Telugu Branch Query', text: 'నాకు బ్రాంచ్ వివరాలు కావాలి' },
-    { label: 'Hindi Complaint', text: 'मुझे अपने कार्ड की शिकायत दर्ज करनी है' },
+    { label: 'What is UPI?', text: 'What is UPI?' },
+    { label: 'Telugu Lost Card', text: 'నా ATM కార్డు పోయింది. ఏం చేయాలి?' },
+    { label: 'Hindi Balance', text: 'मेरा बैंक बैलेंस कितना है?' },
+    { label: 'Fraud Alert (1930)', text: 'Unauthorized fraud transaction happened on my account!' },
     { label: 'Test OTP Block', text: 'My OTP is 456789' },
-  ],
-  REAL_ESTATE: [
-    { label: 'Telugu 2BHK Start', text: 'నాకు ఒక 2BHK ఫ్లాట్ కావాలి.' },
-    { label: 'Switch to EN Location', text: 'I am looking in Kukatpally.' },
-    { label: 'Set Budget 60L', text: 'My budget is 60 lakhs' },
-    { label: 'Schedule Site Visit', text: 'I want to schedule a site visit tomorrow' },
-    { label: 'Hindi Villa Query', text: 'मुझे कोंपल्ली में विला चाहिए बजट 1.7 करोड़' },
   ],
 }
 
+const SILENCE_PROMPT_MS = 18000
+
 export default function CallSimulatorPage() {
   const [config, setConfig] = useState({
-    businessType: 'REAL_ESTATE',
+    businessType: 'BANKING',
     language: 'en-IN',
-    customerPhone: '+919848000201',
-    customerName: 'Srinivas Rao',
-    purpose: '2BHK apartment enquiry',
+    customerPhone: '+919848000101',
+    customerName: 'Ramesh Kumar',
+    purpose: 'Account & banking enquiry',
     manualLanguageOverride: false,
   })
-  const [voiceSettings, setVoiceSettings] = useState({
+  const [voiceSettings] = useState({
     'te-IN': { rate: LANGUAGE_DEFAULTS['te-IN'].rate, pitch: 1.0, volume: 1.0, voiceURI: '' },
     'en-IN': { rate: LANGUAGE_DEFAULTS['en-IN'].rate, pitch: 1.0, volume: 1.0, voiceURI: '' },
     'hi-IN': { rate: LANGUAGE_DEFAULTS['hi-IN'].rate, pitch: 1.0, volume: 1.0, voiceURI: '' },
@@ -52,90 +60,173 @@ export default function CallSimulatorPage() {
   const [activeCall, setActiveCall] = useState(null)
   const [messages, setMessages] = useState([])
   const [input, setInput] = useState('')
-  const [listening, setListening] = useState(false)
   const [autoSpeak, setAutoSpeak] = useState(true)
-  const [isSpeaking, setIsSpeaking] = useState(false)
-  const [activeVoiceInfo, setActiveVoiceInfo] = useState({ name: 'None', lang: '-', source: 'IDLE' })
-  const [audioFormat, setAudioFormat] = useState('mp3')
+  const [autoListen, setAutoListen] = useState(true)
+  const [voiceState, setVoiceState] = useState(VOICE_STATES.IDLE)
+  const [isMicActive, setIsMicActive] = useState(false)
+  const [micPermission, setMicPermission] = useState(
+    isSpeechRecognitionSupported() ? 'PROMPT' : 'UNAVAILABLE'
+  )
+  const [interimTranscript, setInterimTranscript] = useState('')
+  const [audioFormat] = useState('mp3')
   const [ttsStatus, setTtsStatus] = useState(null)
   const [statusNote, setStatusNote] = useState('')
   const [voiceWarning, setVoiceWarning] = useState('')
   const [error, setError] = useState('')
   const [sending, setSending] = useState(false)
   const [voiceList, setVoiceList] = useState([])
-  const [voicesLoaded, setVoicesLoaded] = useState(false)
   const [lastDiagnostics, setLastDiagnostics] = useState(null)
   const [showDiagnostics, setShowDiagnostics] = useState(false)
-  const recognitionRef = useRef(null)
+
+  // Mutable refs avoid stale closures inside async TTS/STT callbacks
+  const listenerRef = useRef(null)
   const chatEndRef = useRef(null)
+  const voiceStateRef = useRef(VOICE_STATES.IDLE)
+  const activeCallRef = useRef(null)
+  const configRef = useRef(config)
+  const autoListenRef = useRef(autoListen)
+  const autoSpeakRef = useRef(autoSpeak)
+  const micPermissionRef = useRef(micPermission)
+  const ttsStatusRef = useRef(ttsStatus)
+  const voiceListRef = useRef(voiceList)
+  const lastSubmittedRef = useRef({ text: '', at: 0 })
+  const lastAiReplyRef = useRef('')
+  const silencePromptTimerRef = useRef(null)
+  const silencePromptCountRef = useRef(0)
+  const mountedRef = useRef(true)
 
-  useEffect(() => {
-    let mounted = true
-    const refreshVoices = () => {
-      if (!mounted) return
-      const v = getLoadedVoices()
-      setVoiceList(v)
-      setVoicesLoaded(true)
-    }
-    if (isSpeechSynthesisSupported()) {
-      waitForVoices(2000).then((v) => {
-        if (!mounted) return
-        setVoiceList(v)
-        setVoicesLoaded(true)
-      })
-      window.speechSynthesis.addEventListener?.('voiceschanged', refreshVoices)
-    } else {
-      setVoicesLoaded(true)
-    }
-    api.get('/ai/voice/status').then((r) => { if (mounted) setTtsStatus(r.data) }).catch(() => {})
+  useEffect(() => { activeCallRef.current = activeCall }, [activeCall])
+  useEffect(() => { configRef.current = config }, [config])
+  useEffect(() => { autoListenRef.current = autoListen }, [autoListen])
+  useEffect(() => { autoSpeakRef.current = autoSpeak }, [autoSpeak])
+  useEffect(() => { micPermissionRef.current = micPermission }, [micPermission])
+  useEffect(() => { ttsStatusRef.current = ttsStatus }, [ttsStatus])
+  useEffect(() => { voiceListRef.current = voiceList }, [voiceList])
 
-    return () => {
-      mounted = false
-      window.speechSynthesis?.removeEventListener?.('voiceschanged', refreshVoices)
-      if (recognitionRef.current) {
-        try { recognitionRef.current.stop() } catch {}
-      }
-      stopAllSpeech()
+  const setSafeVoiceState = useCallback((nextState) => {
+    const resolved = transitionVoiceState(voiceStateRef.current, nextState)
+    voiceStateRef.current = resolved
+    if (mountedRef.current) setVoiceState(resolved)
+    return resolved
+  }, [])
+
+  const clearSilencePromptTimer = useCallback(() => {
+    if (silencePromptTimerRef.current) {
+      clearTimeout(silencePromptTimerRef.current)
+      silencePromptTimerRef.current = null
     }
   }, [])
 
-  useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages])
+  const pauseListening = useCallback(() => {
+    clearSilencePromptTimer()
+    listenerRef.current?.pause()
+    if (mountedRef.current) {
+      setIsMicActive(false)
+      setInterimTranscript('')
+    }
+  }, [clearSilencePromptTimer])
 
-  const availability = getLanguageAvailability(voiceList)
-  const currentLang = normalizeLangCode(config.language)
+  const stopListeningFully = useCallback(() => {
+    clearSilencePromptTimer()
+    listenerRef.current?.stop({ releaseStream: true })
+    if (mountedRef.current) {
+      setIsMicActive(false)
+      setInterimTranscript('')
+    }
+  }, [clearSilencePromptTimer])
 
-  const handleLanguageChange = (newLang) => {
-    stopAllSpeech()
-    setIsSpeaking(false)
-    setVoiceWarning('')
-    setConfig((prev) => ({ ...prev, language: newLang }))
-    if (ttsStatus?.sarvamConfigured) {
-      const speaker = ttsStatus.configuredSpeakers?.[newLang] || ttsStatus.sarvamModel
-      setStatusNote(`Language switched to ${newLang}. Sarvam AI Neural TTS (${speaker}) is ready!`)
+  const sendMessageRef = useRef(null)
+  const speakTextRef = useRef(null)
+
+  const scheduleGentleSilencePrompt = useCallback(() => {
+    clearSilencePromptTimer()
+    const call = activeCallRef.current
+    if (!call || call.status !== 'IN_PROGRESS') return
+    if (silencePromptCountRef.current >= 2) return // Keep listening quietly without nagging forever
+
+    silencePromptTimerRef.current = setTimeout(() => {
+      silencePromptTimerRef.current = null
+      const liveCall = activeCallRef.current
+      if (!liveCall || liveCall.status !== 'IN_PROGRESS') return
+      if (voiceStateRef.current !== VOICE_STATES.LISTENING && voiceStateRef.current !== VOICE_STATES.WAITING_FOR_CUSTOMER) return
+
+      silencePromptCountRef.current += 1
+      const lang = normalizeLangCode(configRef.current.language)
+      const gentleText = lang === 'te-IN'
+        ? 'నేను లైన్‌లోనే ఉన్నాను. మీకు ఇంకా ఏమైనా సహాయం కావాలా?'
+        : lang === 'hi-IN'
+          ? 'मैं लाइन पर ही हूँ। क्या मैं आपकी कोई और मदद कर सकता हूँ?'
+          : 'I am still here on the line whenever you are ready to speak.'
+
+      setSafeVoiceState(VOICE_STATES.WAITING_FOR_CUSTOMER)
+      setMessages((prev) => [...prev, {
+        id: `prompt-${Date.now()}`,
+        role: 'ASSISTANT',
+        language: lang,
+        content: gentleText,
+        detectedIntent: 'WAITING_FOR_CUSTOMER',
+        providerMode: 'LOCAL_SILENCE_PROMPT',
+      }])
+      speakTextRef.current?.(gentleText, lang)
+    }, SILENCE_PROMPT_MS)
+  }, [clearSilencePromptTimer, setSafeVoiceState])
+
+  const resumeListeningIfAllowed = useCallback((langOverride) => {
+    const call = activeCallRef.current
+    const lang = normalizeLangCode(langOverride || configRef.current.language)
+    if (!call || call.status !== 'IN_PROGRESS') return
+
+    // Never auto-listen when disabled or mic unavailable; wait politely for text/manual action
+    if (!autoListenRef.current || !isSpeechRecognitionSupported()
+      || micPermissionRef.current === 'DENIED' || micPermissionRef.current === 'UNAVAILABLE') {
+      setSafeVoiceState(VOICE_STATES.WAITING_FOR_CUSTOMER)
       return
     }
-    const match = selectBestVoice(getLoadedVoices(), newLang, voiceSettings[newLang]?.voiceURI)
-    if (match.compatible && match.voice) {
-      setStatusNote(`Language switched to ${newLang}. Selected browser voice: ${match.voice.name} (${match.voice.lang})`)
-    } else {
-      setVoiceWarning(`No compatible ${newLang} voice is installed in this browser/OS. Text replies remain visible, and English voice fallback is blocked.`)
+
+    const next = setSafeVoiceState(VOICE_STATES.LISTENING)
+    if (canResumeListening(next, call.status, autoListenRef.current, micPermissionRef.current)) {
+      listenerRef.current?.resume(lang)
+      scheduleGentleSilencePrompt()
     }
-  }
+  }, [scheduleGentleSilencePrompt, setSafeVoiceState])
 
-  const speakText = async (text, requestedLang, { force = false } = {}) => {
-    if ((!autoSpeak && !force) || !text) return
-    const lang = normalizeLangCode(requestedLang || currentLang)
+  const speakText = useCallback(async (text, requestedLang, { force = false } = {}) => {
+    if (!text) return
+    if (!autoSpeakRef.current && !force) {
+      resumeListeningIfAllowed(requestedLang)
+      return
+    }
+
+    const lang = normalizeLangCode(requestedLang || configRef.current.language)
     const prefs = voiceSettings[lang] || LANGUAGE_DEFAULTS[lang]
-    setVoiceWarning('')
-    stopAllSpeech()
-    setIsSpeaking(false)
+    const availability = getLanguageAvailability(voiceListRef.current)
+    const currentTtsStatus = ttsStatusRef.current
 
-    // 1. Call backend Sarvam AI TTS (bulbul:v4-flash) when configured, or always for Telugu when no local voice exists
+    // CRITICAL: Pause microphone BEFORE AI speech begins so AI audio cannot trigger echo/feedback
+    pauseListening()
+    stopAllSpeech()
+    setVoiceWarning('')
+    lastAiReplyRef.current = text
+    setSafeVoiceState(VOICE_STATES.AI_SPEAKING)
+
+    const onSpeechDone = () => {
+      if (!mountedRef.current) return
+      const call = activeCallRef.current
+      if (call && call.status === 'IN_PROGRESS') {
+        resumeListeningIfAllowed(lang)
+      } else if (call?.status === 'TRANSFERRED') {
+        setSafeVoiceState(VOICE_STATES.TRANSFERRED)
+      } else if (call?.status === 'COMPLETED') {
+        setSafeVoiceState(VOICE_STATES.COMPLETED)
+      } else {
+        setSafeVoiceState(VOICE_STATES.IDLE)
+      }
+    }
+
+    // 1. Backend Sarvam AI TTS (bulbul:v4-flash) when configured, or always for Telugu when no local voice exists
     const shouldCallBackendTts =
-      Boolean(ttsStatus?.sarvamConfigured) ||
-      Boolean(ttsStatus?.openAiTtsConfigured) ||
+      Boolean(currentTtsStatus?.sarvamConfigured) ||
+      Boolean(currentTtsStatus?.openAiTtsConfigured) ||
       !availability[lang]?.available ||
       lang === 'te-IN'
 
@@ -146,27 +237,31 @@ export default function CallSimulatorPage() {
           language: lang,
         })
         if (!data.browserTtsFallback && data.audioBase64) {
-          setActiveVoiceInfo({ name: data.voice || data.providerMode, lang: data.language || lang, source: `${data.providerMode} (${data.mimeType})` })
           setStatusNote(data.message)
           playAudioBase64(data.audioBase64, data.mimeType || (audioFormat === 'wav' ? 'audio/wav' : 'audio/mpeg'), {
             volume: prefs.volume,
-            onStart: () => setIsSpeaking(true),
-            onEnd: () => setIsSpeaking(false),
-            onError: (msg) => { setIsSpeaking(false); setVoiceWarning(msg) },
+            onStart: () => setSafeVoiceState(VOICE_STATES.AI_SPEAKING),
+            onEnd: onSpeechDone,
+            onError: (msg) => { setVoiceWarning(msg); onSpeechDone() },
           })
           return
         }
         if (data.providerMode === 'SARVAM_TTS_ERROR' || data.providerMode === 'TTS_ERROR') {
           setVoiceWarning(`${data.providerMode}: ${data.message}`)
-          setActiveVoiceInfo({ name: data.voice || '-', lang, source: data.providerMode })
-          if (!availability[lang]?.available) return
+          if (!availability[lang]?.available) {
+            onSpeechDone()
+            return
+          }
         } else if (data.message) {
           setStatusNote(data.message)
         }
       } catch (err) {
         const msg = err.response?.data?.message || 'Backend TTS request failed.'
         setVoiceWarning(msg)
-        if (!availability[lang]?.available) return
+        if (!availability[lang]?.available) {
+          onSpeechDone()
+          return
+        }
       }
     }
 
@@ -177,30 +272,125 @@ export default function CallSimulatorPage() {
       rate: prefs.rate,
       pitch: prefs.pitch,
       volume: prefs.volume,
-      onStart: (voice) => {
-        setIsSpeaking(true)
-        setActiveVoiceInfo({ name: voice.name, lang: voice.lang, source: 'BROWSER_TTS' })
-      },
-      onEnd: () => setIsSpeaking(false),
+      onStart: () => setSafeVoiceState(VOICE_STATES.AI_SPEAKING),
+      onEnd: onSpeechDone,
       onBlocked: ({ message }) => {
-        setIsSpeaking(false)
-        setActiveVoiceInfo({ name: 'No compatible voice', lang, source: 'BLOCKED_NO_FALLBACK' })
         setVoiceWarning(message)
+        onSpeechDone()
       },
       onError: (msg) => {
-        setIsSpeaking(false)
         setError(msg)
+        onSpeechDone()
       },
     })
-    if (result.started && result.voice) {
-      setActiveVoiceInfo({ name: result.voice.name, lang: result.voice.lang, source: `BROWSER_TTS (${result.matchType})` })
+    if (!result.started) {
+      onSpeechDone()
+    }
+  }, [audioFormat, pauseListening, resumeListeningIfAllowed, setSafeVoiceState, voiceSettings])
+
+  useEffect(() => { speakTextRef.current = speakText }, [speakText])
+
+  // Initialize single AutoVoiceListener + voice list + backend TTS status once
+  useEffect(() => {
+    mountedRef.current = true
+
+    listenerRef.current = new AutoVoiceListener({
+      endOfSpeechMs: 1500,
+      restartDelayMs: 320,
+      onPermissionChange: (perm) => {
+        micPermissionRef.current = perm
+        if (mountedRef.current) setMicPermission(perm)
+      },
+      onListeningChange: (listening) => {
+        if (mountedRef.current) setIsMicActive(listening)
+      },
+      onSpeechStart: () => {
+        clearSilencePromptTimer()
+        silencePromptCountRef.current = 0
+        if (voiceStateRef.current === VOICE_STATES.LISTENING || voiceStateRef.current === VOICE_STATES.WAITING_FOR_CUSTOMER) {
+          setSafeVoiceState(VOICE_STATES.CUSTOMER_SPEAKING)
+        }
+      },
+      onInterim: (text) => {
+        if (mountedRef.current) setInterimTranscript(text)
+      },
+      onFinalUtterance: (utterance) => {
+        if (!mountedRef.current) return
+        const check = shouldAcceptTranscript(utterance, {
+          lastSubmittedText: lastSubmittedRef.current.text,
+          lastSubmittedAt: lastSubmittedRef.current.at,
+          lastAiReply: lastAiReplyRef.current,
+          voiceState: voiceStateRef.current,
+        })
+        if (!check.accept) {
+          if (activeCallRef.current?.status === 'IN_PROGRESS'
+            && voiceStateRef.current !== VOICE_STATES.AI_SPEAKING
+            && voiceStateRef.current !== VOICE_STATES.PROCESSING) {
+            setSafeVoiceState(VOICE_STATES.LISTENING)
+          }
+          return
+        }
+        sendMessageRef.current?.(check.text, { fromVoice: true })
+      },
+      onError: (msg) => {
+        if (mountedRef.current) setVoiceWarning(msg)
+      },
+    })
+
+    const refreshVoices = () => {
+      if (!mountedRef.current) return
+      setVoiceList(getLoadedVoices())
+    }
+    if (isSpeechSynthesisSupported()) {
+      waitForVoices(2000).then((v) => { if (mountedRef.current) setVoiceList(v) })
+      window.speechSynthesis.addEventListener?.('voiceschanged', refreshVoices)
+    }
+    api.get('/ai/voice/status').then((r) => { if (mountedRef.current) setTtsStatus(r.data) }).catch(() => {})
+
+    return () => {
+      mountedRef.current = false
+      clearSilencePromptTimer()
+      window.speechSynthesis?.removeEventListener?.('voiceschanged', refreshVoices)
+      listenerRef.current?.stop({ releaseStream: true })
+      stopAllSpeech()
+    }
+  }, [clearSilencePromptTimer, setSafeVoiceState])
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [messages, interimTranscript])
+
+  const currentLang = normalizeLangCode(config.language)
+
+  const handleLanguageChange = (newLang) => {
+    stopAllSpeech()
+    setVoiceWarning('')
+    setConfig((prev) => ({ ...prev, language: newLang }))
+    listenerRef.current?.setLanguage(newLang)
+    if (ttsStatus?.sarvamConfigured) {
+      const speaker = ttsStatus.configuredSpeakers?.[newLang] || ttsStatus.sarvamModel
+      setStatusNote(`Language switched to ${newLang}. Sarvam AI Neural TTS (${speaker}) is ready.`)
+    } else {
+      const match = selectBestVoice(getLoadedVoices(), newLang, voiceSettings[newLang]?.voiceURI)
+      if (match.compatible && match.voice) {
+        setStatusNote(`Language switched to ${newLang}. Selected browser voice: ${match.voice.name} (${match.voice.lang})`)
+      } else {
+        setVoiceWarning(`No compatible ${newLang} voice is installed in this browser/OS. Text replies remain visible, and English voice fallback is blocked.`)
+      }
+    }
+    if (activeCallRef.current?.status === 'IN_PROGRESS' && voiceStateRef.current === VOICE_STATES.AI_SPEAKING) {
+      resumeListeningIfAllowed(newLang)
     }
   }
 
   const startCall = async (direction) => {
+    stopListeningFully()
     stopAllSpeech()
-    setIsSpeaking(false)
+    silencePromptCountRef.current = 0
+    lastSubmittedRef.current = { text: '', at: 0 }
+    lastAiReplyRef.current = ''
     setError(''); setStatusNote(''); setVoiceWarning(''); setLastDiagnostics(null)
+
     try {
       const endpoint = direction === 'INCOMING' ? '/calls/incoming' : '/calls/outgoing'
       const payload = direction === 'INCOMING'
@@ -222,36 +412,67 @@ export default function CallSimulatorPage() {
             customerName: config.customerName,
           }
       const { data } = await api.post(endpoint, payload)
+      activeCallRef.current = data.call
       setActiveCall(data.call)
       setMessages(data.messages || [])
-      setStatusNote(`Simulated ${direction} call started in MOCK_SIMULATOR mode (no real phone line).`)
-      if (data.messages?.[0]?.content) {
-        speakText(data.messages[0].content, data.call.language)
+
+      // Request microphone permission ONCE per call when Auto-Listening is enabled
+      if (autoListenRef.current) {
+        if (!isSpeechRecognitionSupported()) {
+          setMicPermission('UNAVAILABLE')
+          setVoiceWarning('Automatic listening is unavailable in this browser (no Web Speech API). Use Chrome/Edge or continue with text input below.')
+        } else {
+          const perm = await listenerRef.current?.ensurePermission()
+          micPermissionRef.current = perm
+          setMicPermission(perm)
+        }
+      }
+
+      setStatusNote(`Simulated ${direction} call started. Hands-free listening starts automatically after the greeting.`)
+      const greeting = data.messages?.[0]?.content
+      if (greeting) {
+        await speakText(greeting, data.call.language)
+      } else {
+        resumeListeningIfAllowed(data.call.language)
       }
     } catch (e) {
       setError(e.response?.data?.message || 'Failed to start simulated call')
     }
   }
 
-  const sendMessage = async (textOverride) => {
+  const sendMessage = useCallback(async (textOverride, { fromVoice = false } = {}) => {
+    const call = activeCallRef.current
     const text = (textOverride !== undefined ? textOverride : input).trim()
-    if (!activeCall || !text) return
+    if (!call || call.status !== 'IN_PROGRESS' || !text) return
+
+    // Deduplicate rapid accidental double-clicks or double STT flushes
+    const now = Date.now()
+    if (fromVoice) {
+      lastSubmittedRef.current = { text, at: now }
+    } else if (text === lastSubmittedRef.current.text && (now - lastSubmittedRef.current.at) < 1200) {
+      return
+    } else {
+      lastSubmittedRef.current = { text, at: now }
+    }
+
+    silencePromptCountRef.current = 0
+    pauseListening()
     stopAllSpeech()
-    setIsSpeaking(false)
+    setSafeVoiceState(VOICE_STATES.PROCESSING)
     setError(''); setSending(true)
     if (textOverride === undefined) setInput('')
 
-    const tempCustomerMsg = { id: `tmp-${Date.now()}`, role: 'CUSTOMER', language: config.language, content: text }
+    const tempCustomerMsg = { id: `tmp-${now}`, role: 'CUSTOMER', language: configRef.current.language, content: text }
     setMessages((prev) => [...prev, tempCustomerMsg])
 
     try {
       const { data } = await api.post('/ai/chat', {
-        callId: activeCall.id,
+        callId: call.id,
         message: text,
-        businessType: activeCall.businessType,
-        preferredLanguage: config.language,
-        manualLanguageOverride: config.manualLanguageOverride,
-        customerPhone: activeCall.customerPhone,
+        businessType: call.businessType,
+        preferredLanguage: configRef.current.language,
+        manualLanguageOverride: configRef.current.manualLanguageOverride,
+        customerPhone: call.customerPhone,
       })
       setMessages((prev) => [...prev, {
         id: `ai-${Date.now()}`,
@@ -264,52 +485,73 @@ export default function CallSimulatorPage() {
       setLastDiagnostics(data.diagnostics || null)
       if (data.languageSwitched) {
         setConfig((prev) => ({ ...prev, language: data.responseLanguage }))
-        setStatusNote(`Language switched to ${data.responseLanguage}. Updating voice selection.`)
+        listenerRef.current?.setLanguage(data.responseLanguage)
+        setStatusNote(`Language switched to ${data.responseLanguage}. Updating voice and listener language.`)
       }
       if (data.requiresHumanTransfer) {
-        setActiveCall((prev) => ({ ...prev, status: 'TRANSFERRED' }))
+        const nextCall = { ...call, status: 'TRANSFERRED' }
+        activeCallRef.current = nextCall
+        setActiveCall(nextCall)
+        stopListeningFully()
+      } else if (data.shouldEndCall) {
+        const nextCall = { ...call, status: 'COMPLETED' }
+        activeCallRef.current = nextCall
+        setActiveCall(nextCall)
+        stopListeningFully()
       }
-      if (data.shouldEndCall) {
-        setActiveCall((prev) => ({ ...prev, status: 'COMPLETED' }))
-      }
-      speakText(data.reply, data.responseLanguage)
+      await speakText(data.reply, data.responseLanguage)
     } catch (e) {
       setError(e.response?.data?.message || 'Failed to send message to AI engine')
+      resumeListeningIfAllowed()
     } finally {
       setSending(false)
     }
-  }
+  }, [input, pauseListening, resumeListeningIfAllowed, setSafeVoiceState, speakText, stopListeningFully])
 
-  const toggleMic = () => {
-    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
-    if (!SpeechRec) {
-      setError('Browser Web Speech API is not supported in this browser. Please use Chrome/Edge or type messages below.')
+  useEffect(() => { sendMessageRef.current = sendMessage }, [sendMessage])
+
+  const handleToggleAutoListen = async () => {
+    const next = !autoListen
+    setAutoListen(next)
+    autoListenRef.current = next
+    if (!next) {
+      pauseListening()
+      if (activeCallRef.current?.status === 'IN_PROGRESS' && voiceStateRef.current === VOICE_STATES.LISTENING) {
+        setSafeVoiceState(VOICE_STATES.WAITING_FOR_CUSTOMER)
+      }
       return
     }
-    if (listening && recognitionRef.current) {
-      recognitionRef.current.stop()
-      setListening(false)
+    if (activeCallRef.current?.status === 'IN_PROGRESS'
+      && voiceStateRef.current !== VOICE_STATES.AI_SPEAKING
+      && voiceStateRef.current !== VOICE_STATES.PROCESSING) {
+      const started = await listenerRef.current?.start(configRef.current.language)
+      if (started) {
+        setSafeVoiceState(VOICE_STATES.LISTENING)
+        scheduleGentleSilencePrompt()
+      }
+    }
+  }
+
+  const startManualListening = async () => {
+    if (!activeCallRef.current || activeCallRef.current.status !== 'IN_PROGRESS') return
+    if (!isSpeechRecognitionSupported()) {
+      setError('Browser Web Speech API is not supported here. Use Chrome/Edge or type messages below.')
       return
     }
     stopAllSpeech()
-    setIsSpeaking(false)
-    const rec = new SpeechRec()
-    rec.lang = currentLang
-    rec.interimResults = false
-    rec.maxAlternatives = 1
-    rec.onstart = () => { setListening(true); setError('') }
-    rec.onresult = (event) => {
-      const transcript = event.results[0][0].transcript
-      setInput(transcript)
-      sendMessage(transcript)
+    setError('')
+    const started = await listenerRef.current?.start(configRef.current.language)
+    if (started) {
+      setSafeVoiceState(VOICE_STATES.LISTENING)
+      scheduleGentleSilencePrompt()
     }
-    rec.onerror = (event) => {
-      setError(`Microphone recognition error: ${event.error}`)
-      setListening(false)
+  }
+
+  const stopManualListening = () => {
+    pauseListening()
+    if (activeCallRef.current?.status === 'IN_PROGRESS') {
+      setSafeVoiceState(VOICE_STATES.WAITING_FOR_CUSTOMER)
     }
-    rec.onend = () => setListening(false)
-    recognitionRef.current = rec
-    rec.start()
   }
 
   const verifyBankingAuth = async () => {
@@ -321,21 +563,29 @@ export default function CallSimulatorPage() {
 
   const transferHuman = async () => {
     if (!activeCall) return
+    stopListeningFully()
     stopAllSpeech()
-    setIsSpeaking(false)
     await api.post(`/calls/${activeCall.id}/transfer`, {})
-    setActiveCall((prev) => ({ ...prev, status: 'TRANSFERRED' }))
-    setStatusNote('Call transferred to human representative.')
+    const nextCall = { ...activeCall, status: 'TRANSFERRED' }
+    activeCallRef.current = nextCall
+    setActiveCall(nextCall)
+    setSafeVoiceState(VOICE_STATES.TRANSFERRED)
+    setStatusNote('Transfer request logged and call handed off. (No live human agent is connected in simulator mode.)')
   }
 
   const endCall = async () => {
     if (!activeCall) return
+    stopListeningFully()
     stopAllSpeech()
-    setIsSpeaking(false)
-    await api.post(`/calls/${activeCall.id}/end`, { reason: 'Ended in Local Call Simulator' })
-    setActiveCall((prev) => ({ ...prev, status: 'COMPLETED' }))
-    setStatusNote('Call ended and saved to Call History.')
+    await api.post(`/calls/${activeCall.id}/end`, { reason: 'Manually ended in Local Call Simulator' })
+    const nextCall = { ...activeCall, status: 'COMPLETED' }
+    activeCallRef.current = nextCall
+    setActiveCall(nextCall)
+    setSafeVoiceState(VOICE_STATES.COMPLETED)
+    setStatusNote('Call manually ended. Full transcript saved to Call History.')
   }
+
+  const stateMeta = VOICE_STATE_META[voiceState] || VOICE_STATE_META.IDLE
 
   return (
     <div>
@@ -346,26 +596,13 @@ export default function CallSimulatorPage() {
       <div className="grid grid-3" style={{ alignItems: 'start', marginBottom: 18 }}>
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title">Call Controls</h3>
-            {activeCall && <span className={`badge ${activeCall.status === 'IN_PROGRESS' ? 'badge-green' : 'badge-gray'}`}>{activeCall.status}</span>}
+            <h3 className="card-title">ABC Bank Controls</h3>
+            <span className="badge badge-blue">BANKING-ONLY</span>
           </div>
 
           <div className="form-group">
-            <label>Business Domain</label>
-            <select className="select" value={config.businessType} disabled={activeCall?.status === 'IN_PROGRESS'}
-              onChange={(e) => {
-                const biz = e.target.value
-                setConfig({
-                  ...config,
-                  businessType: biz,
-                  customerPhone: biz === 'BANKING' ? '+919848000101' : '+919848000201',
-                  customerName: biz === 'BANKING' ? 'Ramesh Kumar' : 'Srinivas Rao',
-                  purpose: biz === 'BANKING' ? 'Account & loan enquiry' : '2BHK apartment enquiry',
-                })
-              }}>
-              <option value="BANKING">ABC Bank (Banking)</option>
-              <option value="REAL_ESTATE">ABC Properties (Real Estate)</option>
-            </select>
+            <label>Active Business Domain</label>
+            <input className="input" value="ABC Bank (Banking-Only · Phase 1)" readOnly />
           </div>
 
           <div className="form-group">
@@ -383,10 +620,26 @@ export default function CallSimulatorPage() {
             Lock reply to selected language (disable auto-detect)
           </label>
 
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.8rem', marginBottom: 12 }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.8rem', marginBottom: 8 }}>
             <input type="checkbox" checked={autoSpeak} onChange={(e) => setAutoSpeak(e.target.checked)} />
             <Volume2 size={14} /> Speak AI responses aloud
           </label>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.8rem', marginBottom: 12 }}>
+            <input type="checkbox" checked={autoListen} onChange={handleToggleAutoListen} />
+            <Radio size={14} /> Automatic Listening: <strong>{autoListen ? 'ON' : 'OFF'}</strong>
+          </label>
+
+          {lastDiagnostics?.collectedInfo && Object.keys(lastDiagnostics.collectedInfo).length > 0 && (
+            <div style={{ marginBottom: 12, padding: 10, background: '#eff6ff', borderRadius: 8, border: '1px solid #bfdbfe', fontSize: '0.76rem' }}>
+              <div style={{ fontWeight: 700, marginBottom: 4, color: '#1e40af' }}>Collected Information</div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {Object.entries(lastDiagnostics.collectedInfo).map(([k, v]) => (
+                  <span key={k} className="badge badge-blue">{k}: {String(v)}</span>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="form-group">
             <label>Customer Phone</label>
@@ -412,11 +665,15 @@ export default function CallSimulatorPage() {
 
           {activeCall && activeCall.status === 'IN_PROGRESS' && (
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12, paddingTop: 12, borderTop: '1px solid #e2e8f0' }}>
-              {activeCall.businessType === 'BANKING' && (
-                <button className="btn btn-outline btn-sm" onClick={verifyBankingAuth} disabled={activeCall.authVerified}>
-                  <ShieldCheck size={14} /> {activeCall.authVerified ? 'Auth Verified' : 'Simulate Bank Auth'}
-                </button>
-              )}
+              <button className="btn btn-outline btn-sm" onClick={verifyBankingAuth} disabled={activeCall.authVerified}>
+                <ShieldCheck size={14} /> {activeCall.authVerified ? 'Auth Verified' : 'Simulate Bank Auth'}
+              </button>
+              <button className="btn btn-outline btn-sm" onClick={startManualListening} disabled={isMicActive || voiceState === VOICE_STATES.AI_SPEAKING}>
+                <Mic size={14} /> Start Listening
+              </button>
+              <button className="btn btn-outline btn-sm" onClick={stopManualListening} disabled={!isMicActive}>
+                <MicOff size={14} /> Stop Listening
+              </button>
               <button className="btn btn-warning btn-sm" onClick={transferHuman}>
                 <UserCheck size={14} /> Transfer Human
               </button>
@@ -428,20 +685,28 @@ export default function CallSimulatorPage() {
         </div>
 
         <div className="card" style={{ gridColumn: 'span 2' }}>
-          <div className="card-header">
+          <div className="card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
             <h3 className="card-title">
-              {activeCall ? `Live Call: ${activeCall.callSid} (${activeCall.businessType})` : 'Conversation Window'}
+              {activeCall ? `ABC Bank Live Call: ${activeCall.callSid}` : 'ABC Bank Customer Care'}
             </h3>
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-              {isSpeaking && <span className="badge badge-green">Speaking...</span>}
-              {activeCall && <span className="badge badge-blue">{activeCall.modeLabel}</span>}
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+              <span className={`badge ${stateMeta.badge}`}>{stateMeta.label}</span>
+              <span className={`badge ${autoListen ? 'badge-green' : 'badge-gray'}`}>
+                Auto-Listen: {autoListen ? 'ON' : 'OFF'}
+              </span>
+              <span className="badge badge-blue">{currentLang}</span>
+              {activeCall && activeCall.status === 'IN_PROGRESS' && (
+                <button className="btn btn-danger btn-sm" onClick={endCall}>
+                  <PhoneOff size={13} /> End Call
+                </button>
+              )}
             </div>
           </div>
 
           <div className="chat-window">
             {messages.length === 0 && (
               <div style={{ margin: 'auto', textAlign: 'center', color: '#64748b' }}>
-                Click <strong>Start Incoming</strong> or <strong>Start Outgoing</strong> to begin a simulated multilingual voice call.
+                Click <strong>Start Incoming</strong> or <strong>Start Outgoing</strong> to begin a hands-free simulated multilingual voice call.
               </div>
             )}
             {messages.map((m) => (
@@ -468,13 +733,19 @@ export default function CallSimulatorPage() {
                 </div>
               </div>
             ))}
+            {interimTranscript && (
+              <div className="bubble bubble-customer" style={{ opacity: 0.7, fontStyle: 'italic' }}>
+                <div>{interimTranscript}</div>
+                <div className="bubble-meta"><span>Customer Speaking (live transcript)...</span></div>
+              </div>
+            )}
             <div ref={chatEndRef} />
           </div>
 
           {activeCall && activeCall.status === 'IN_PROGRESS' && (
             <>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 10 }}>
-                {(SAMPLE_PROMPTS[activeCall.businessType] || []).map((p) => (
+                {SAMPLE_PROMPTS.BANKING.map((p) => (
                   <button key={p.label} className="btn btn-outline btn-sm" disabled={sending} onClick={() => sendMessage(p.text)}>
                     {p.label}
                   </button>
@@ -485,13 +756,18 @@ export default function CallSimulatorPage() {
               </div>
 
               <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-                <button className={`btn ${listening ? 'btn-danger' : 'btn-outline'}`} onClick={toggleMic} title="Speak via microphone">
-                  {listening ? <MicOff size={16} /> : <Mic size={16} />}
-                  {listening ? 'Listening...' : 'Speak'}
+                <button
+                  className={`btn ${isMicActive ? 'btn-success' : 'btn-outline'}`}
+                  onClick={isMicActive ? stopManualListening : startManualListening}
+                  disabled={voiceState === VOICE_STATES.AI_SPEAKING}
+                  title="Manual microphone override (Auto-listening runs automatically during active calls)"
+                >
+                  {isMicActive ? <Mic size={16} /> : <MicOff size={16} />}
+                  {isMicActive ? 'Listening' : 'Mic Off'}
                 </button>
                 <input
                   className="input"
-                  placeholder="Type or speak in English, తెలుగు, or हिंदी..."
+                  placeholder="Speak hands-free, or type in English, తెలుగు, or हिंदी..."
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && sendMessage()}
@@ -512,6 +788,7 @@ export default function CallSimulatorPage() {
                     {lastDiagnostics.verificationSource}
                   </span>
                   <span className="badge badge-gray">{lastDiagnostics.processingTimeMs} ms</span>
+                  {lastDiagnostics.wordCount != null && <span className="badge badge-gray">{lastDiagnostics.wordCount} words</span>}
                 </div>
                 <button type="button" className="btn btn-outline btn-sm" onClick={() => setShowDiagnostics(!showDiagnostics)}>
                   {showDiagnostics ? 'Hide' : 'Show'} Diagnostics

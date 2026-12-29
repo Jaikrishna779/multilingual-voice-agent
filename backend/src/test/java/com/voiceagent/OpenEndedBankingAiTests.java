@@ -140,12 +140,12 @@ class OpenEndedBankingAiTests {
                 // === E. CREDIT SCORE (8) ===
                 new BankingCase("E01", "CREDIT_SCORE", "en-IN", "What is my current CIBIL score?", List.of("cannot", "live", "700"), true),
                 new BankingCase("E02", "CREDIT_SCORE", "en-IN", "What credit score is required for a home loan?", List.of("700", "680", "score"), true),
-                new BankingCase("E03", "CREDIT_SCORE", "en-IN", "How can I improve my low credit score?", List.of("30%", "emi", "report"), true),
-                new BankingCase("E04", "CREDIT_SCORE", "en-IN", "Can I check a free credit report annually?", List.of("free", "report", "rbi"), true),
+                new BankingCase("E03", "CREDIT_SCORE", "en-IN", "How can I improve my low credit score?", List.of("emi", "dues", "improve"), true),
+                new BankingCase("E04", "CREDIT_SCORE", "en-IN", "Can I check a free credit report annually?", List.of("cibil", "report", "free"), true),
                 new BankingCase("E05", "CREDIT_SCORE", "te-IN", "నా క్రెడిట్ స్కోర్ ఎంత ఉండాలి?", List.of("700", "680", "లైవ్"), true),
-                new BankingCase("E06", "CREDIT_SCORE", "te-IN", "తక్కువ క్రెడిట్ స్కోర్ ను ఎలా పెంచుకోవాలి?", List.of("30%", "emi", "రిపోర్ట్"), true),
+                new BankingCase("E06", "CREDIT_SCORE", "te-IN", "తక్కువ క్రెడిట్ స్కోర్ ను ఎలా పెంచుకోవాలి?", List.of("emi", "బకాయి", "మెరుగు"), true),
                 new BankingCase("E07", "CREDIT_SCORE", "hi-IN", "मेरा सिबिल स्कोर कितना है?", List.of("लाइव", "700", "680"), true),
-                new BankingCase("E08", "CREDIT_SCORE", "hi-IN", "कम क्रेडिट स्कोर कैसे बढ़ाएं?", List.of("30%", "emi", "रिपोर्ट"), true),
+                new BankingCase("E08", "CREDIT_SCORE", "hi-IN", "कम क्रेडिट स्कोर कैसे बढ़ाएं?", List.of("emi", "बकाया", "बढ़ेगा"), true),
 
                 // === F. DEPOSITS & SAVINGS (10) ===
                 new BankingCase("F01", "DEPOSITS", "en-IN", "What is a fixed deposit and premature withdrawal rule?", List.of("fd", "premature", "penalty"), true),
