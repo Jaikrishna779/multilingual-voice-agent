@@ -1,0 +1,52 @@
+# Render Blueprint — Multilingual AI Voice Calling Agent (Preview / Testing)
+# IMPORTANT: Set SARVAM_API_KEY in Render Dashboard -> Environment Variables (never commit keys!).
+# After deploy, set CORS_ALLOWED_ORIGINS on the backend to your actual frontend URL,
+# and set VITE_API_BASE_URL on the frontend to your actual backend URL.
+
+services:
+  - type: web
+    name: voice-agent-backend
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /actuator/health
+    envVars:
+      - key: SPRING_PROFILES_ACTIVE
+        value: h2
+      - key: APP_REQUIRE_AUTH
+        value: "false"
+      - key: OUTGOING_ALLOW_REAL_CALLS
+        value: "false"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: SARVAM_API_KEY
+        sync: false
+      - key: SARVAM_LLM_MODEL
+        value: sarvam-105b-conversations
+      - key: SARVAM_TTS_MODEL
+        value: bulbul:v4-flash
+      - key: SARVAM_TELUGU_SPEAKER
+        value: kavitha_te_conversation
+      - key: SARVAM_HINDI_SPEAKER
+        value: ritu_hi_customer
+      - key: SARVAM_ENGLISH_SPEAKER
+        value: simran_en_customer
+      - key: CORS_ALLOWED_ORIGINS
+        value: https://voice-agent-frontend.onrender.com
+
+  - type: web
+    name: voice-agent-frontend
+    runtime: static
+    rootDir: frontend
+    plan: free
+    buildCommand: npm install && npm run build
+    staticPublishPath: dist
+    envVars:
+      - key: VITE_API_BASE_URL
+        value: https://voice-agent-backend.onrender.com
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+
