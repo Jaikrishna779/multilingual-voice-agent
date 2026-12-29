@@ -279,5 +279,19 @@ public class ApiDtos {
             String consentSource,
             String notes
     ) {}
+
+    public record BankingKnowledgeRequest(
+            @NotBlank String category,
+            @NotBlank String topicKey,
+            @NotBlank String title,
+            String keywords,
+            @NotBlank String contentEn,
+            String contentTe,
+            String contentHi,
+            String sourceLabel,
+            Boolean requiresAuth,
+            Boolean requiresBranchConfirmation,
+            Boolean enabled
+    ) {}
 }
 

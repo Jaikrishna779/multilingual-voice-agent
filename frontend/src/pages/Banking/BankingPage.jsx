@@ -11,13 +11,34 @@ export default function BankingPage() {
   const [txns, setTxns] = useState([])
   const [complaints, setComplaints] = useState([])
   const [profile, setProfile] = useState(null)
+  const [knowledge, setKnowledge] = useState([])
+  const [kbCategory, setKbCategory] = useState('ALL')
+  const [kbSearch, setKbSearch] = useState('')
+  const [editingKbId, setEditingKbId] = useState(null)
+  const [kbForm, setKbForm] = useState({
+    category: 'ACCOUNTS', topicKey: '', title: '', keywords: '',
+    contentEn: '', contentTe: '', contentHi: '',
+    sourceLabel: 'BANK_POLICY_CONFIG', requiresAuth: false, requiresBranchConfirmation: false, enabled: true,
+  })
   const [compForm, setCompForm] = useState({ category: 'CARD_SERVICE', description: '', priority: 'MEDIUM' })
   const [msg, setMsg] = useState('')
+  const [err, setErr] = useState('')
+
+  const KB_CATEGORIES = ['ALL', 'ACCOUNTS', 'CARDS', 'DIGITAL_BANKING', 'LOANS', 'CREDIT_SCORE', 'DEPOSITS', 'TRANSACTIONS', 'BANK_SERVICES', 'SECURITY']
+
+  const loadKnowledge = (cat = kbCategory, q = kbSearch) => {
+    const params = new URLSearchParams()
+    if (cat && cat !== 'ALL') params.set('category', cat)
+    if (q && q.trim()) params.set('q', q.trim())
+    const suffix = params.toString() ? `?${params.toString()}` : ''
+    api.get(`/banking/knowledge${suffix}`).then((r) => setKnowledge(r.data)).catch(() => {})
+  }
 
   const load = () => {
     api.get('/banking/loans').then((r) => setLoans(r.data))
     api.get('/banking/complaints').then((r) => setComplaints(r.data))
     api.get('/banking/profile').then((r) => setProfile(r.data))
+    loadKnowledge()
     if (isAdmin) {
       api.get('/banking/accounts/mock').then((r) => setAccounts(r.data)).catch(() => {})
       api.get('/banking/transactions/mock').then((r) => setTxns(r.data)).catch(() => {})
@@ -25,6 +46,73 @@ export default function BankingPage() {
   }
 
   useEffect(() => { load() }, [isAdmin])
+
+  const resetKbForm = () => {
+    setEditingKbId(null)
+    setKbForm({
+      category: 'ACCOUNTS', topicKey: '', title: '', keywords: '',
+      contentEn: '', contentTe: '', contentHi: '',
+      sourceLabel: 'BANK_POLICY_CONFIG', requiresAuth: false, requiresBranchConfirmation: false, enabled: true,
+    })
+  }
+
+  const saveKnowledge = async (e) => {
+    e.preventDefault()
+    setErr('')
+    try {
+      if (editingKbId) {
+        await api.put(`/banking/knowledge/${editingKbId}`, kbForm)
+        setMsg(`Updated knowledge entry: ${kbForm.topicKey}`)
+      } else {
+        const { data } = await api.post('/banking/knowledge', kbForm)
+        setMsg(`Added knowledge entry: ${data.topicKey}`)
+      }
+      resetKbForm()
+      loadKnowledge()
+    } catch (error) {
+      setErr(error.response?.data?.message || 'Failed to save knowledge entry')
+    }
+  }
+
+  const editKnowledge = (item) => {
+    setEditingKbId(item.id)
+    setKbForm({
+      category: item.category || 'ACCOUNTS',
+      topicKey: item.topicKey || '',
+      title: item.title || '',
+      keywords: item.keywords || '',
+      contentEn: item.contentEn || '',
+      contentTe: item.contentTe || '',
+      contentHi: item.contentHi || '',
+      sourceLabel: item.sourceLabel || 'BANK_POLICY_CONFIG',
+      requiresAuth: Boolean(item.requiresAuth),
+      requiresBranchConfirmation: Boolean(item.requiresBranchConfirmation),
+      enabled: item.enabled !== false,
+    })
+  }
+
+  const toggleKnowledge = async (item) => {
+    setErr('')
+    try {
+      await api.put(`/banking/knowledge/${item.id}`, { ...item, enabled: !item.enabled })
+      setMsg(`${item.topicKey} ${!item.enabled ? 'enabled' : 'disabled'}`)
+      loadKnowledge()
+    } catch (error) {
+      setErr(error.response?.data?.message || 'Failed to update knowledge entry')
+    }
+  }
+
+  const deleteKnowledge = async (item) => {
+    setErr('')
+    try {
+      await api.delete(`/banking/knowledge/${item.id}`)
+      setMsg(`Deleted knowledge entry: ${item.topicKey}`)
+      if (editingKbId === item.id) resetKbForm()
+      loadKnowledge()
+    } catch (error) {
+      setErr(error.response?.data?.message || 'Failed to delete knowledge entry')
+    }
+  }
 
   const submitComplaint = async (e) => {
     e.preventDefault()
@@ -43,9 +131,11 @@ export default function BankingPage() {
         <strong>SECURITY NOTICE:</strong> All banking balances and transactions are strictly <strong>DEMO MOCK DATA</strong>. Sensitive mock records are restricted to <code>ROLE_ADMIN</code>. The AI agent never asks for OTP, ATM PIN, CVV, passwords, or full card numbers.
       </div>
       {msg && <div className="alert alert-success">{msg}</div>}
+      {err && <div className="alert alert-danger">{err}</div>}
 
       <div className="tabs">
         <button className={`tab-btn ${tab === 'loans' ? 'active' : ''}`} onClick={() => setTab('loans')}>Loan Products</button>
+        <button className={`tab-btn ${tab === 'knowledge' ? 'active' : ''}`} onClick={() => setTab('knowledge')}>Knowledge Base ({knowledge.length})</button>
         <button className={`tab-btn ${tab === 'faqs' ? 'active' : ''}`} onClick={() => setTab('faqs')}>FAQs & Branches</button>
         <button className={`tab-btn ${tab === 'complaints' ? 'active' : ''}`} onClick={() => setTab('complaints')}>Complaints</button>
         <button className={`tab-btn ${tab === 'accounts' ? 'active' : ''}`} onClick={() => setTab('accounts')}>Mock Accounts (Admin)</button>
@@ -66,6 +156,137 @@ export default function BankingPage() {
               <p style={{ fontSize: '0.8rem', color: '#64748b' }}>Max Tenure: {l.maxTenureYears} years · Fee: {l.processingFeeInfo}</p>
             </div>
           ))}
+        </div>
+      )}
+
+      {tab === 'knowledge' && (
+        <div>
+          <div className="card" style={{ marginBottom: 16 }}>
+            <div className="card-header" style={{ flexWrap: 'wrap', gap: 10 }}>
+              <h3 className="card-title">Open-Ended Banking Knowledge Base</h3>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <select
+                  className="select"
+                  style={{ width: 180 }}
+                  value={kbCategory}
+                  onChange={(e) => { setKbCategory(e.target.value); loadKnowledge(e.target.value, kbSearch) }}
+                >
+                  {KB_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
+                </select>
+                <input
+                  className="input"
+                  style={{ width: 220 }}
+                  placeholder="Search EN / TE / HI topics..."
+                  value={kbSearch}
+                  onChange={(e) => { setKbSearch(e.target.value); loadKnowledge(kbCategory, e.target.value) }}
+                />
+              </div>
+            </div>
+            <p style={{ fontSize: '0.82rem', color: '#64748b', marginBottom: 12 }}>
+              Admins can add, edit, or toggle banking policies here without modifying Java source code. Sarvam LLM retrieves matching entries on every banking turn and marks branch-confirmation items honestly.
+            </p>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Category</th><th>Topic</th><th>Source</th><th>Flags</th><th>Status</th>{isAdmin && <th>Actions</th>}</tr>
+                </thead>
+                <tbody>
+                  {knowledge.map((item) => (
+                    <tr key={item.id}>
+                      <td><span className="badge badge-blue">{item.category}</span></td>
+                      <td>
+                        <div style={{ fontWeight: 600, fontSize: '0.86rem' }}>{item.title}</div>
+                        <code style={{ fontSize: '0.72rem' }}>{item.topicKey}</code>
+                        <div style={{ fontSize: '0.78rem', color: '#475569', marginTop: 4 }}>{item.contentEn}</div>
+                      </td>
+                      <td><span className="badge badge-purple">{item.sourceLabel}</span></td>
+                      <td style={{ fontSize: '0.74rem' }}>
+                        {item.requiresAuth && <div>Auth Required</div>}
+                        {item.requiresBranchConfirmation && <div style={{ color: '#b45309' }}>Confirm at Branch</div>}
+                        {!item.requiresAuth && !item.requiresBranchConfirmation && <span style={{ color: '#64748b' }}>General</span>}
+                      </td>
+                      <td>
+                        <span className={`badge ${item.enabled ? 'badge-green' : 'badge-red'}`}>
+                          {item.enabled ? 'ACTIVE' : 'DISABLED'}
+                        </span>
+                      </td>
+                      {isAdmin && (
+                        <td style={{ whiteSpace: 'nowrap' }}>
+                          <button className="btn btn-outline btn-sm" style={{ marginRight: 4 }} onClick={() => editKnowledge(item)}>Edit</button>
+                          <button className="btn btn-outline btn-sm" style={{ marginRight: 4 }} onClick={() => toggleKnowledge(item)}>
+                            {item.enabled ? 'Disable' : 'Enable'}
+                          </button>
+                          <button className="btn btn-outline btn-sm" style={{ color: '#dc2626' }} onClick={() => deleteKnowledge(item)}>Delete</button>
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {isAdmin && (
+            <div className="card">
+              <div className="card-header">
+                <h3 className="card-title">{editingKbId ? `Edit Entry: ${kbForm.topicKey}` : 'Add Banking Knowledge Entry'}</h3>
+                {editingKbId && <button className="btn btn-outline btn-sm" onClick={resetKbForm}>Cancel Edit</button>}
+              </div>
+              <form onSubmit={saveKnowledge}>
+                <div className="grid grid-3" style={{ gap: 12 }}>
+                  <div className="form-group">
+                    <label>Category</label>
+                    <select className="select" value={kbForm.category} onChange={(e) => setKbForm({ ...kbForm, category: e.target.value })}>
+                      {KB_CATEGORIES.filter((c) => c !== 'ALL').map((c) => <option key={c} value={c}>{c}</option>)}
+                    </select>
+                  </div>
+                  <div className="form-group">
+                    <label>Topic Key (unique)</label>
+                    <input className="input" placeholder="e.g. CARD_ANNUAL_FEE" value={kbForm.topicKey} onChange={(e) => setKbForm({ ...kbForm, topicKey: e.target.value })} required />
+                  </div>
+                  <div className="form-group">
+                    <label>Source Label</label>
+                    <select className="select" value={kbForm.sourceLabel} onChange={(e) => setKbForm({ ...kbForm, sourceLabel: e.target.value })}>
+                      <option value="BANK_POLICY_CONFIG">BANK_POLICY_CONFIG</option>
+                      <option value="RBI_GUIDANCE">RBI_GUIDANCE</option>
+                      <option value="DATABASE_PRODUCT_INFO">DATABASE_PRODUCT_INFO</option>
+                      <option value="STANDARD_BANKING_PROCEDURE">STANDARD_BANKING_PROCEDURE</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="grid grid-2" style={{ gap: 12 }}>
+                  <div className="form-group">
+                    <label>Title</label>
+                    <input className="input" value={kbForm.title} onChange={(e) => setKbForm({ ...kbForm, title: e.target.value })} required />
+                  </div>
+                  <div className="form-group">
+                    <label>Multilingual Keywords (comma-separated EN, TE, HI)</label>
+                    <input className="input" placeholder="fd, fixed deposit, ఎఫ్‌డి, एफडी" value={kbForm.keywords} onChange={(e) => setKbForm({ ...kbForm, keywords: e.target.value })} />
+                  </div>
+                </div>
+                <div className="form-group">
+                  <label>Verified Answer (English)</label>
+                  <textarea className="textarea" rows={2} value={kbForm.contentEn} onChange={(e) => setKbForm({ ...kbForm, contentEn: e.target.value })} required />
+                </div>
+                <div className="grid grid-2" style={{ gap: 12 }}>
+                  <div className="form-group">
+                    <label>Verified Answer (Telugu — optional)</label>
+                    <textarea className="textarea" rows={2} value={kbForm.contentTe} onChange={(e) => setKbForm({ ...kbForm, contentTe: e.target.value })} />
+                  </div>
+                  <div className="form-group">
+                    <label>Verified Answer (Hindi — optional)</label>
+                    <textarea className="textarea" rows={2} value={kbForm.contentHi} onChange={(e) => setKbForm({ ...kbForm, contentHi: e.target.value })} />
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 18, marginBottom: 12, flexWrap: 'wrap', fontSize: '0.84rem' }}>
+                  <label><input type="checkbox" checked={kbForm.requiresAuth} onChange={(e) => setKbForm({ ...kbForm, requiresAuth: e.target.checked })} /> Requires customer authentication</label>
+                  <label><input type="checkbox" checked={kbForm.requiresBranchConfirmation} onChange={(e) => setKbForm({ ...kbForm, requiresBranchConfirmation: e.target.checked })} /> Requires branch confirmation for exact fees/rates</label>
+                  <label><input type="checkbox" checked={kbForm.enabled} onChange={(e) => setKbForm({ ...kbForm, enabled: e.target.checked })} /> Enabled</label>
+                </div>
+                <button className="btn btn-primary btn-sm" type="submit">{editingKbId ? 'Update Entry' : 'Add Knowledge Entry'}</button>
+              </form>
+            </div>
+          )}
         </div>
       )}
 

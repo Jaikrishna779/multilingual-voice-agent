@@ -79,7 +79,7 @@ public class SarvamLlmClientService {
         body.put("model", activeModel);
         body.put("messages", messages);
         body.put("temperature", Math.max(0.0, Math.min(1.0, temperature)));
-        body.put("max_tokens", Math.max(64, Math.min(600, maxTokens)));
+        body.put("max_tokens", Math.max(64, Math.min(800, maxTokens)));
         body.put("stream", false);
 
         for (int attempt = 0; attempt <= MAX_RATE_LIMIT_RETRIES; attempt++) {

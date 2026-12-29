@@ -508,7 +508,7 @@ export default function CallSimulatorPage() {
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: showDiagnostics ? 8 : 0 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <span style={{ fontSize: '0.78rem', fontWeight: 700 }}>Dev AI Diagnostics</span>
-                  <span className={`badge ${lastDiagnostics.verificationSource === 'DATABASE_VERIFIED' ? 'badge-green' : lastDiagnostics.verificationSource === 'BUSINESS_RULE_VERIFIED' ? 'badge-blue' : lastDiagnostics.verificationSource === 'INFORMATION_UNAVAILABLE' ? 'badge-amber' : 'badge-gray'}`}>
+                  <span className={`badge ${lastDiagnostics.verificationSource === 'DATABASE_VERIFIED' ? 'badge-green' : lastDiagnostics.verificationSource === 'KNOWLEDGE_BASE_VERIFIED' ? 'badge-purple' : lastDiagnostics.verificationSource === 'BUSINESS_RULE_VERIFIED' ? 'badge-blue' : lastDiagnostics.verificationSource === 'INFORMATION_UNAVAILABLE' ? 'badge-amber' : 'badge-gray'}`}>
                     {lastDiagnostics.verificationSource}
                   </span>
                   <span className="badge badge-gray">{lastDiagnostics.processingTimeMs} ms</span>
@@ -525,6 +525,9 @@ export default function CallSimulatorPage() {
                   <div><strong>Intent:</strong> <code>{lastDiagnostics.intent}</code></div>
                   <div><strong>LLM Model:</strong> <code>{lastDiagnostics.llmModel}</code></div>
                   <div><strong>DB Records:</strong> {lastDiagnostics.databaseRecordsSummary}</div>
+                  {lastDiagnostics.knowledgeCount > 0 && (
+                    <div style={{ gridColumn: 'span 2' }}><strong>KB Sources ({lastDiagnostics.knowledgeCount}):</strong> {(lastDiagnostics.retrievedKnowledgeTopics || []).join(', ')}</div>
+                  )}
                   <div style={{ gridColumn: 'span 2' }}><strong>Context:</strong> <code>{JSON.stringify(lastDiagnostics.conversationContext)}</code></div>
                   {lastDiagnostics.errorDetails && (
                     <div style={{ gridColumn: 'span 2', color: '#dc2626' }}><strong>LLM Error (fallback used):</strong> {lastDiagnostics.errorDetails}</div>

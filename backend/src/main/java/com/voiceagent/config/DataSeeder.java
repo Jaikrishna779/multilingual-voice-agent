@@ -34,6 +34,7 @@ public class DataSeeder implements CommandLineRunner {
     private final ComplaintRepository complaintRepository;
     private final CallRecordRepository callRecordRepository;
     private final PasswordEncoder passwordEncoder;
+    private final com.voiceagent.banking.BankingKnowledgeService bankingKnowledgeService;
 
     public DataSeeder(TenantRepository tenantRepository,
                       RoleRepository roleRepository,
@@ -50,7 +51,8 @@ public class DataSeeder implements CommandLineRunner {
                       AppointmentRepository appointmentRepository,
                       ComplaintRepository complaintRepository,
                       CallRecordRepository callRecordRepository,
-                      PasswordEncoder passwordEncoder) {
+                      PasswordEncoder passwordEncoder,
+                      com.voiceagent.banking.BankingKnowledgeService bankingKnowledgeService) {
         this.tenantRepository = tenantRepository;
         this.roleRepository = roleRepository;
         this.userRepository = userRepository;
@@ -67,6 +69,7 @@ public class DataSeeder implements CommandLineRunner {
         this.complaintRepository = complaintRepository;
         this.callRecordRepository = callRecordRepository;
         this.passwordEncoder = passwordEncoder;
+        this.bankingKnowledgeService = bankingKnowledgeService;
     }
 
     @Override
@@ -316,6 +319,9 @@ public class DataSeeder implements CommandLineRunner {
             saveCall(tenant, "SIM-DEMO-1003", c4, reAgent, "+919848000202", Enums.BusinessType.REAL_ESTATE, Enums.CallDirection.INCOMING, "en-IN", Enums.CallStatus.COMPLETED, "3BHK Gachibowli site visit", "Scheduled site visit for Skyline Towers", 240);
             saveCall(tenant, "SIM-DEMO-1004", c2, bankAgent, "+919848000102", Enums.BusinessType.BANKING, Enums.CallDirection.INCOMING, "hi-IN", Enums.CallStatus.MISSED, "General support", "Disconnected early", 0);
         }
+
+        // Idempotently seed open-ended Banking Knowledge Base (works for fresh and existing DBs)
+        bankingKnowledgeService.seedDefaultsIfMissing(tenant);
     }
 
     private Customer saveCustomer(Tenant tenant, String name, String phone, String email, Enums.BusinessType biz, String lang, String req, Enums.LeadStatus status, boolean verified) {

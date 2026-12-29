@@ -421,3 +421,25 @@ CREATE TABLE audit_logs (
     INDEX idx_audit_action_created (action, created_at)
 ) ENGINE=InnoDB;
 
+-- 20. Banking Knowledge Base (Admin-Manageable Multilingual Grounding)
+CREATE TABLE banking_knowledge_entries (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id BIGINT NOT NULL,
+    category VARCHAR(40) NOT NULL,
+    topic_key VARCHAR(80) NOT NULL,
+    title VARCHAR(160) NOT NULL,
+    keywords TEXT NOT NULL,
+    content_en TEXT NOT NULL,
+    content_te TEXT NOT NULL,
+    content_hi TEXT NOT NULL,
+    source_label VARCHAR(50) NOT NULL DEFAULT 'STANDARD_BANKING_PROCEDURE',
+    requires_auth BOOLEAN NOT NULL DEFAULT FALSE,
+    requires_branch_confirmation BOOLEAN NOT NULL DEFAULT FALSE,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_bke_tenant_topic (tenant_id, topic_key),
+    CONSTRAINT fk_bke_tenant FOREIGN KEY (tenant_id) REFERENCES tenants(id),
+    INDEX idx_bke_tenant_cat (tenant_id, category, enabled)
+) ENGINE=InnoDB;
+

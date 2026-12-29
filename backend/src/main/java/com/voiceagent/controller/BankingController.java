@@ -1,7 +1,10 @@
 package com.voiceagent.controller;
 
+import com.voiceagent.banking.BankingKnowledgeService;
 import com.voiceagent.banking.MockBankingApiService;
+import com.voiceagent.dto.ApiDtos.BankingKnowledgeRequest;
 import com.voiceagent.dto.ApiDtos.ComplaintCreateRequest;
+import com.voiceagent.entity.BankingKnowledgeEntry;
 import com.voiceagent.entity.Complaint;
 import com.voiceagent.entity.LoanProduct;
 import com.voiceagent.util.TenantContextUtil;
@@ -18,10 +21,14 @@ import java.util.Map;
 public class BankingController {
 
     private final MockBankingApiService bankingService;
+    private final BankingKnowledgeService knowledgeService;
     private final TenantContextUtil tenantContextUtil;
 
-    public BankingController(MockBankingApiService bankingService, TenantContextUtil tenantContextUtil) {
+    public BankingController(MockBankingApiService bankingService,
+                             BankingKnowledgeService knowledgeService,
+                             TenantContextUtil tenantContextUtil) {
         this.bankingService = bankingService;
+        this.knowledgeService = knowledgeService;
         this.tenantContextUtil = tenantContextUtil;
     }
 
@@ -91,6 +98,38 @@ public class BankingController {
                         "faqsJson", bp.getFaqsJson() != null ? bp.getFaqsJson() : "[]"
                 ))
                 .orElse(Map.of());
+    }
+
+    @GetMapping("/knowledge")
+    public List<BankingKnowledgeEntry> listKnowledge(
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String q) {
+        return knowledgeService.listAll(tenantContextUtil.getCurrentTenantId(), category, q);
+    }
+
+    @GetMapping("/knowledge/categories")
+    public List<String> knowledgeCategories() {
+        return BankingKnowledgeService.CATEGORIES;
+    }
+
+    @PostMapping("/knowledge")
+    @PreAuthorize("hasRole('ADMIN')")
+    public BankingKnowledgeEntry createKnowledge(@Valid @RequestBody BankingKnowledgeRequest req) {
+        return knowledgeService.create(tenantContextUtil.getCurrentTenantId(), req);
+    }
+
+    @PutMapping("/knowledge/{id}")
+    @PreAuthorize("hasRole('ADMIN')")
+    public BankingKnowledgeEntry updateKnowledge(@PathVariable Long id,
+                                                 @Valid @RequestBody BankingKnowledgeRequest req) {
+        return knowledgeService.update(tenantContextUtil.getCurrentTenantId(), id, req);
+    }
+
+    @DeleteMapping("/knowledge/{id}")
+    @PreAuthorize("hasRole('ADMIN')")
+    public Map<String, Object> deleteKnowledge(@PathVariable Long id) {
+        knowledgeService.delete(tenantContextUtil.getCurrentTenantId(), id);
+        return Map.of("deleted", true, "id", id);
     }
 }
 

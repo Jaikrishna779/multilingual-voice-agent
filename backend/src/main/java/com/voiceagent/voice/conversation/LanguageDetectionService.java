@@ -10,13 +10,16 @@ import java.util.Locale;
 public class LanguageDetectionService {
 
     private static final List<String> TELUGU_TRANSLIT = List.of(
-            "naaku", "naku", "kavali", "kavala", "meeru", "miro", "telugu", "namaskaram",
-            "ekkada", "entha", "cheppandi", "dhara", "badratha", "khatha", "rupayalu", "unnaya", "unnavi", "chusthunnanu"
+            "naaku", "naku", "nenu", "kavali", "kavala", "kaavali", "meeru", "miro", "telugu", "namaskaram",
+            "ekkada", "entha", "cheppandi", "cheptara", "chestara", "cheyyali", "cheyyandi", "cheyyadaniki",
+            "dhara", "badratha", "khatha", "rupayalu", "unnaya", "unnavi", "unnadi", "undhi",
+            "chusthunnanu", "chupinchandi", "teesukovali", "ayindi", "poyindi", "kat", "entho", "ela", "naa"
     );
 
     private static final List<String> HINDI_TRANSLIT = List.of(
-            "mujhe", "chahiye", "mera", "meri", "namaste", "kya", "hai", "kripya",
-            "hindi", "bataiye", "batao", "kitna", "khata", "karna", "shikayat", "dekh raha", "dekh rahi", "dhanyavad"
+            "mujhe", "chahiye", "mera", "meri", "mere", "namaste", "kya", "hai", "hain", "kripya",
+            "hindi", "bataiye", "batao", "kitna", "khata", "karna", "karo", "kaise", "kahan", "kab",
+            "shikayat", "dekh raha", "dekh rahi", "dhanyavad", "paise", "kat gaye", "todna", "band", "chalu", "nahi"
     );
 
     private static final List<String> ENGLISH_HINTS = List.of(
