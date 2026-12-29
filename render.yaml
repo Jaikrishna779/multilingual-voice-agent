@@ -33,7 +33,7 @@ services:
       - key: SARVAM_ENGLISH_SPEAKER
         value: simran_en_customer
       - key: CORS_ALLOWED_ORIGINS
-        value: https://voice-agent-frontend.onrender.com
+        value: https://voice-agent-frontend-eaq4.onrender.com
 
   - type: web
     name: voice-agent-frontend
@@ -43,7 +43,7 @@ services:
     staticPublishPath: dist
     envVars:
       - key: VITE_API_BASE_URL
-        value: https://voice-agent-backend.onrender.com
+        value: https://voice-agent-backend-8vr8.onrender.com
     routes:
       - type: rewrite
         source: /*
